@@ -494,7 +494,7 @@ FILL_JS = r"""([policy, inputSel, buttonSel]) => {
 OPEN_JS = r"""(policy) => {
   const norm = (s) => (s || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
   const text = document.body && document.body.innerText || "";
-  if (/amount due|next amount due|amount outstanding|payment due|current due/i.test(text)) return false;
+  if (/amount due|next amount due|payment due|next due|due date|due on|amount outstanding|outstanding invoice|invoice due|current due|minimum due|balance due|past due|installment|next payment|last payment|amount owed/i.test(text)) return false;
   const link = [...document.querySelectorAll("a")].find((a) => a.offsetParent !== null && norm(a.innerText).includes(norm(policy)));
   if (!link) return false;
   link.removeAttribute("target");
@@ -1050,7 +1050,7 @@ POLICY_PAGE_JS = r"""(policy) => {
   const norm = (s) => (s || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
   const text = document.body && document.body.innerText || "";
   return norm(text).includes(norm(policy)) &&
-    /amount due|next amount due|payment due|next due|due date|amount outstanding|current due|minimum due|balance due/i.test(text);
+    /amount due|next amount due|payment due|next due|due date|due on|amount outstanding|outstanding invoice|invoice due|current due|minimum due|balance due|past due|installment|next payment|last payment|amount owed/i.test(text);
 }"""
 
 FIND_JS = r"""(d) => {
@@ -1094,7 +1094,10 @@ def ai_next_action(policy, names, obs, history, hints=""):
         '{"action":"fail","reason":"..."}  (policy not found, or the site can\'t do it)\n'
         "Tips: use the policy search box (often 'Policy #', 'Find', 'Quick Search', 'Search'); "
         "open the matching policy from the results; billing is often under a 'Billing', 'Payments' "
-        "or 'Account' tab. Never type passwords. Don't repeat an action that didn't change anything. "
+        "or 'Account' tab. Billing wording differs by carrier: 'Outstanding Invoice Due on: <date> <amount>', "
+        "'No Outstanding Invoice', 'Next Installment', 'Amount Due', 'Balance' all mean you're on the right "
+        "page: answer done. If the agency's tips below say where the information is, do exactly that. "
+        "Never type passwords. Don't repeat an action that didn't change anything. "
         "The agency is licensed only in Texas: whenever a page asks for a state, choose Texas (TX).\n\n"
         + (f"Tips from the agency for this site (follow them):\n{hints}\n\n" if hints else "")
         + f"Your previous actions:\n{chr(10).join(history[-8:]) or '(none)'}\n\n"
@@ -1161,14 +1164,31 @@ def _do_step(ctx, page, step, policy):
     return page
 
 
+def _marked_labels(url):
+    """Labels from spots you marked on this site ('Outstanding Invoice Due on:')."""
+    site = site_domain(urlparse(url or "").hostname or "")
+    out = []
+    for h in (recipes().get("_hints") or {}).get(site) or []:
+        first = (h.get("near") or "").split(" | ")[0].strip()
+        if len(re.findall(r"[A-Za-z]{3,}", first)) >= 2:  # a real label, not just a date or amount
+            out.append(first[:60])
+    return out
+
+
 def _on_policy_page(page, policy):
     try:
-        return bool(page.evaluate(POLICY_PAGE_JS, policy))
+        if page.evaluate(POLICY_PAGE_JS, policy):
+            return True
+        labels = _marked_labels(page.url)
+        if labels:
+            text = page.evaluate("() => (document.body && document.body.innerText || '')") or ""
+            return _norm_js(policy) in _norm_js(text) and any(l.lower() in text.lower() for l in labels)
+        return False
     except Exception:
         return False
 
 
-BILLING_RE = re.compile(r"amount due|next amount due|payment due|next due|due date|amount outstanding|"
+BILLING_RE = re.compile(r"amount due|next amount due|payment due|next due|due date|due on|amount outstanding|outstanding invoice|invoice due|current due|minimum due|balance due|past due|installment|next payment|last payment|amount owed|"
                         r"current due|minimum due|balance due", re.I)
 
 
