@@ -1682,40 +1682,131 @@ def parse_due_report(html):
     return rows
 
 
+# AgencyMatrix: signed in = its menu shows; signed out = a password box shows
+AM_STATE_JS = r"""() => {
+  const t = (document.body && document.body.innerText) || "";
+  const pw = [...document.querySelectorAll("input[type=password]")].some((i) => i.offsetParent !== null);
+  return { inside: /Rolodex|File Locker|E\.O\.D\./.test(t), login: pw };
+}"""
+
+AM_MARK_LOGIN_JS = r"""() => {
+  const vis = (el) => el && el.offsetParent !== null && !el.disabled;
+  document.querySelectorAll("[data-tp=amuser],[data-tp=ampass],[data-tp=amgo]").forEach((e) => e.removeAttribute("data-tp"));
+  const pass = [...document.querySelectorAll("input[type=password]")].find(vis);
+  if (!pass) return false;
+  const users = [...document.querySelectorAll("input")].filter(vis)
+    .filter((i) => /^(text|email|)$/i.test(i.getAttribute("type") || "") &&
+                   (i.compareDocumentPosition(pass) & Node.DOCUMENT_POSITION_FOLLOWING));
+  const user = users[users.length - 1];
+  if (!user) return false;
+  user.setAttribute("data-tp", "amuser");
+  pass.setAttribute("data-tp", "ampass");
+  const go = [...document.querySelectorAll("button, input[type=submit], input[type=button], a")].filter(vis)
+    .find((b) => /^(log ?in|sign ?in|submit|go)$/i.test((b.innerText || b.value || "").trim()));
+  if (go) go.setAttribute("data-tp", "amgo");
+  return true;
+}"""
+
+
+def _am_state(page):
+    """'in' (menu showing), 'login' (password box showing, page or iframe), or None (still loading)."""
+    login = False
+    for fr in page.frames:
+        try:
+            st = fr.evaluate(AM_STATE_JS)
+        except Exception:
+            continue
+        if st["inside"]:
+            return "in"
+        login = login or st["login"]
+    return "login" if login else None
+
+
+def _am_wait_state(page, secs=25):
+    end = time.time() + secs
+    while time.time() < end:
+        st = _am_state(page)
+        if st:
+            return st
+        live.tick(page)
+        page.wait_for_timeout(500)
+    return None
+
+
+def _am_login(page):
+    """Sign in with MATRIX_LOGIN / MATRIX_PASSWORD. Returns an error or None."""
+    user, pw = os.getenv("MATRIX_LOGIN"), os.getenv("MATRIX_PASSWORD")
+    if not user or not pw:
+        return "MATRIX_LOGIN / MATRIX_PASSWORD aren't set on Railway"
+    for fr in page.frames:
+        try:
+            if not fr.evaluate(AM_MARK_LOGIN_JS):
+                continue
+        except Exception:
+            continue
+        live.say("Signing in to AgencyMatrix", page)
+        fr.locator("[data-tp=amuser]").first.fill(user)
+        fr.locator("[data-tp=ampass]").first.fill(pw)
+        if fr.locator("[data-tp=amgo]").count():
+            fr.locator("[data-tp=amgo]").first.click()
+        else:
+            fr.locator("[data-tp=ampass]").first.press("Enter")
+        log(f"[login] AgencyMatrix with MATRIX_LOGIN ({user})")
+        return None
+    return "couldn't find AgencyMatrix's username box"
+
+
 def _am_open(ctx, page, task, what):
-    """Open AgencyMatrix signed in. If sign-in fails, ask the admin to sign in on the
-    live screen. Returns (page, error or None)."""
+    """Open AgencyMatrix signed in (MATRIX_LOGIN / MATRIX_PASSWORD). If that doesn't work,
+    ask the admin to sign in on the live screen. Returns (page, error or None)."""
     live.say(f"Opening AgencyMatrix to pull {what}", page)
     page.goto(AM_HOME, wait_until="domcontentloaded", timeout=45000)
-    settle(page)
-    err, _ = sign_in_if_needed(page, AM_HOST, "AgencyMatrix")
-    if not err:
-        return page, None
+    err = None
+    for _ in range(3):
+        st = _am_wait_state(page)
+        if st == "in":
+            return page, None
+        if st == "login":
+            err = _am_login(page)
+            if err:
+                break
+            st = _am_wait_state(page, 30)
+            if st == "in":
+                log("[login] AgencyMatrix: signed in")
+                return page, None
+            # Still not in: an email code page or similar. The general sign-in handles codes
+            err2, _ = sign_in_if_needed(page, AM_HOST, "AgencyMatrix")
+            err = err2 or "AgencyMatrix didn't accept MATRIX_LOGIN / MATRIX_PASSWORD"
+            if _am_wait_state(page, 15) == "in":
+                return page, None
+        else:
+            err = f"AgencyMatrix never finished loading ({page.url})"
+            page.reload(wait_until="domcontentloaded", timeout=45000)
+    log(f"[login] AgencyMatrix: {err}")
     res, page, _ = ask_for_help(ctx, page, task, f"AgencyMatrix: {err}. Please sign in on the screen, "
                                                  "then press Let AI continue.")
     if res not in ("done", "resume"):
         return page, err
-    err, _ = sign_in_if_needed(page, AM_HOST, "AgencyMatrix")  # make sure it really is signed in now
-    return page, err
+    return page, None if _am_wait_state(page, 15) == "in" else err
 
 
 def _am_report_page(ctx, page, task, url, what):
-    """Open the AgencyMatrix report page (Reports > Policy Due Dates / Transaction Detail)
-    on the live screen, so you can watch it and take over. If it bounced to sign-in,
-    sign in again. Returns (page, error or None)."""
-    live.say(f"Opening {what} in AgencyMatrix", page)
-    page.goto(url, wait_until="domcontentloaded", timeout=45000)
-    settle(page)
-    try:
-        page.wait_for_function("() => /run\\s*report/i.test(document.body.innerText || '')", timeout=15000)
-    except Exception:
-        err, _ = sign_in_if_needed(page, AM_HOST, "AgencyMatrix")
-        if err:
-            return page, err
+    """Open the AgencyMatrix report page (Policy Due Dates / Transaction Detail) on the
+    live screen. Signs in again if AgencyMatrix logged us out. Returns (page, error or None)."""
+    for attempt in range(2):
+        live.say(f"Opening {what} in AgencyMatrix", page)
         page.goto(url, wait_until="domcontentloaded", timeout=45000)
-        settle(page)
-    live.say(f"{what} open, pulling the report", page)
-    return page, None
+        try:
+            page.wait_for_function("() => /run\\s*report/i.test(document.body.innerText || '')", timeout=20000)
+            live.say(f"{what} open, pulling the report", page)
+            return page, None
+        except Exception:
+            pass
+        if attempt == 0:
+            page, err = _am_open(ctx, page, task, what)  # logged out: sign in, then try once more
+            if err:
+                return page, err
+    return page, f"the {what} page didn't load (still on {page.url})"
 
 
 def _am_guarded(ctx, page, task, what, work):
@@ -1771,6 +1862,8 @@ def am_run(ctx, page, task, form_url, what, overrides, url, fields, good):
         page, err = _am_report_page(ctx, page, task, form_url, what)
         if err:
             return None, page, err
+    if not _has_run_button(page):
+        return None, page, f"the {what} form isn't on the screen ({page.url})"
     try:
         out = page.evaluate(AM_FORM_POST_JS, [overrides, url, fields])
     except Exception as e:
