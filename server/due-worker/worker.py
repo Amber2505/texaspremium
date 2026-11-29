@@ -1850,7 +1850,7 @@ def _am_guarded(ctx, page, task, what, work):
     return work(page)
 
 
-def _am_run_click(ctx, page, fr, overrides):
+def _am_run_click(ctx, page, fr, overrides, good):
     """Like a person: fill in the dates, click the RUN REPORT button, read the report that opens."""
     live.say("Pressing RUN REPORT", page)
     try:
@@ -1865,13 +1865,18 @@ def _am_run_click(ctx, page, fr, overrides):
     end = time.time() + 60
     while time.time() < end:
         for pg in list(ctx.pages):
-            for f in pg.frames:  # the report opens in a new tab, this tab, or the frame
-                if "action=run" in (f.url or "").lower():
+            for f in pg.frames:  # the report shows up in a new tab, this tab, or the frame
+                try:
+                    shown = f.evaluate("() => document.title + ' ' + ((document.body && document.body.innerText) || '').slice(0, 1500)")
+                except Exception:
+                    continue
+                if good(shown):  # right report, right date, whatever the address is
                     try:
                         f.wait_for_load_state("load", timeout=30000)
                     except Exception:
                         pass
                     html = f.content()
+                    log(f"[am] report is on the screen ({f.url[:80]})")
                     if pg is not page:
                         pg.close()
                     return html, page
@@ -1900,7 +1905,7 @@ def am_run(ctx, page, task, form_url, what, overrides, url, fields, good):
     log(f"[am] {what}: direct request didn't bring the report back (HTTP {out.get('status')}, "
         f"form {'found' if out.get('fromForm') else 'not found'}, fields: "
         f"{', '.join(out.get('fields') or [])[:300]}). Clicking RUN REPORT instead")
-    html, page = _am_run_click(ctx, page, fr, overrides)
+    html, page = _am_run_click(ctx, page, fr, overrides, good)
     if html and good(html):
         return html, page, None
     return None, page, "the report didn't come back after clicking RUN REPORT"
