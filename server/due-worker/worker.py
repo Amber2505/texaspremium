@@ -1682,28 +1682,27 @@ def parse_due_report(html):
     return rows
 
 
-# AgencyMatrix: signed in = its menu shows; signed out = a password box shows
+# AgencyMatrix: signed in = its menu shows; signed out = a password box shows.
+# (Visible check that also works for floating login boxes, unlike offsetParent.)
 AM_STATE_JS = r"""() => {
+  const vis = (el) => !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden" && !el.disabled;
   const t = (document.body && document.body.innerText) || "";
-  const pw = [...document.querySelectorAll("input[type=password]")].some((i) => i.offsetParent !== null);
-  return { inside: /Rolodex|File Locker|E\.O\.D\./.test(t), login: pw };
+  const pw = [...document.querySelectorAll("input[type=password]")].some(vis);
+  return { inside: !pw && /Rolodex|File Locker|E\.O\.D\./.test(t), login: pw };
 }"""
 
-AM_MARK_LOGIN_JS = r"""() => {
-  const vis = (el) => el && el.offsetParent !== null && !el.disabled;
-  document.querySelectorAll("[data-tp=amuser],[data-tp=ampass],[data-tp=amgo]").forEach((e) => e.removeAttribute("data-tp"));
-  const pass = [...document.querySelectorAll("input[type=password]")].find(vis);
-  if (!pass) return false;
-  const users = [...document.querySelectorAll("input")].filter(vis)
-    .filter((i) => /^(text|email|)$/i.test(i.getAttribute("type") || "") &&
-                   (i.compareDocumentPosition(pass) & Node.DOCUMENT_POSITION_FOLLOWING));
-  const user = users[users.length - 1];
-  if (!user) return false;
-  user.setAttribute("data-tp", "amuser");
-  pass.setAttribute("data-tp", "ampass");
-  const go = [...document.querySelectorAll("button, input[type=submit], input[type=button], a")].filter(vis)
-    .find((b) => /^(log ?in|sign ?in|submit|go)$/i.test((b.innerText || b.value || "").trim()));
-  if (go) go.setAttribute("data-tp", "amgo");
+# The RUN REPORT button is a picture: find it by its text, alt, title, value or image name
+RUN_MARK_JS = r"""() => {
+  const vis = (el) => !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+  document.querySelectorAll("[data-tp=amrun]").forEach((e) => e.removeAttribute("data-tp"));
+  const re = /run\s*_?report|runreport|btn_?run|run_?btn/i;
+  const hits = [...document.querySelectorAll("a, button, input, img, div, span, td")].filter(vis).filter((e) =>
+    re.test([(e.innerText || "").slice(0, 40), e.value, e.alt, e.title, e.getAttribute("src"), e.id, e.className].join(" ")));
+  if (!hits.length) return false;
+  hits.sort((a, b) => a.getBoundingClientRect().width * a.getBoundingClientRect().height -
+                      b.getBoundingClientRect().width * b.getBoundingClientRect().height);
+  const el = hits[0];
+  (el.closest("a, button") || el).setAttribute("data-tp", "amrun");
   return true;
 }"""
 
@@ -1734,26 +1733,41 @@ def _am_wait_state(page, secs=25):
 
 
 def _am_login(page):
-    """Sign in with MATRIX_LOGIN / MATRIX_PASSWORD. Returns an error or None."""
+    """Sign in like a person: click the username box, type, click the password box, type,
+    click Login. Uses MATRIX_LOGIN / MATRIX_PASSWORD. Returns an error or None."""
     user, pw = os.getenv("MATRIX_LOGIN"), os.getenv("MATRIX_PASSWORD")
     if not user or not pw:
         return "MATRIX_LOGIN / MATRIX_PASSWORD aren't set on Railway"
     for fr in page.frames:
         try:
-            if not fr.evaluate(AM_MARK_LOGIN_JS):
+            pbox = fr.locator("input[type=password]:visible").first
+            if not pbox.count():
                 continue
-        except Exception:
-            continue
-        live.say("Signing in to AgencyMatrix", page)
-        fr.locator("[data-tp=amuser]").first.fill(user)
-        fr.locator("[data-tp=ampass]").first.fill(pw)
-        if fr.locator("[data-tp=amgo]").count():
-            fr.locator("[data-tp=amgo]").first.click()
-        else:
-            fr.locator("[data-tp=ampass]").first.press("Enter")
-        log(f"[login] AgencyMatrix with MATRIX_LOGIN ({user})")
-        return None
-    return "couldn't find AgencyMatrix's username box"
+            ubox = fr.locator("input[type=text]:visible, input[type=email]:visible, input:not([type]):visible").first
+            if not ubox.count():
+                return "couldn't find AgencyMatrix's username box"
+            live.say("Signing in to AgencyMatrix", page)
+            ubox.click()
+            ubox.fill("")
+            ubox.press_sequentially(user, delay=random.randint(60, 120))
+            time.sleep(random.uniform(0.4, 0.9))
+            pbox.click()
+            pbox.fill("")
+            pbox.press_sequentially(pw, delay=random.randint(60, 120))
+            time.sleep(random.uniform(0.3, 0.7))
+            btn = fr.get_by_role("button", name=re.compile(r"log\s*in|sign\s*in|submit", re.I))
+            if not btn.count():
+                btn = fr.locator("input[type=submit]:visible, input[type=image]:visible")
+            if btn.count():
+                btn.first.click()
+            else:
+                pbox.press("Enter")
+            log(f"[login] AgencyMatrix with MATRIX_LOGIN ({user})")
+            return None
+        except Exception as e:
+            log(f"[login] AgencyMatrix typing failed: {str(e)[:150]}")
+            return f"couldn't type into AgencyMatrix's sign-in form ({str(e)[:80]})"
+    return "couldn't find AgencyMatrix's password box"
 
 
 def _am_open(ctx, page, task, what):
@@ -1790,18 +1804,32 @@ def _am_open(ctx, page, task, what):
     return page, None if _am_wait_state(page, 15) == "in" else err
 
 
+def _am_form_frame(page):
+    """The page or frame that holds the report form (it may sit inside a frame)."""
+    for test in ("() => !!document.querySelector('[name=sdate]')",
+                 "() => /Report Selection/.test((document.body && document.body.innerText) || '')"):
+        for fr in page.frames:
+            try:
+                if fr.evaluate(test):
+                    return fr
+            except Exception:
+                continue
+    return None
+
+
 def _am_report_page(ctx, page, task, url, what):
     """Open the AgencyMatrix report page (Policy Due Dates / Transaction Detail) on the
     live screen. Signs in again if AgencyMatrix logged us out. Returns (page, error or None)."""
     for attempt in range(2):
         live.say(f"Opening {what} in AgencyMatrix", page)
         page.goto(url, wait_until="domcontentloaded", timeout=45000)
-        try:
-            page.wait_for_function("() => /run\\s*report/i.test(document.body.innerText || '')", timeout=20000)
-            live.say(f"{what} open, pulling the report", page)
-            return page, None
-        except Exception:
-            pass
+        end = time.time() + 25
+        while time.time() < end:
+            if _am_form_frame(page):
+                live.say(f"{what} open, pulling the report", page)
+                return page, None
+            live.tick(page)
+            page.wait_for_timeout(500)
         if attempt == 0:
             page, err = _am_open(ctx, page, task, what)  # logged out: sign in, then try once more
             if err:
@@ -1822,34 +1850,31 @@ def _am_guarded(ctx, page, task, what, work):
     return work(page)
 
 
-def _has_run_button(page):
-    try:
-        return bool(page.evaluate("() => /run\\s*report/i.test(document.body.innerText || '')"))
-    except Exception:
-        return False
-
-
-def _am_run_click(ctx, page, overrides):
-    """Like a person: fill in the dates, press RUN REPORT, read the report page that opens."""
+def _am_run_click(ctx, page, fr, overrides):
+    """Like a person: fill in the dates, click the RUN REPORT button, read the report that opens."""
     live.say("Pressing RUN REPORT", page)
     try:
-        page.evaluate(SET_FIELDS_JS, overrides)
-        page.get_by_text(re.compile(r"run\s*report", re.I)).last.click(timeout=10000)
+        fr.evaluate(SET_FIELDS_JS, overrides)
+        if not fr.evaluate(RUN_MARK_JS):
+            log("[am] couldn't find the RUN REPORT button")
+            return None, page
+        fr.locator("[data-tp=amrun]").first.click(timeout=10000)
     except Exception as e:
         log(f"[am] couldn't press RUN REPORT: {str(e)[:150]}")
         return None, page
     end = time.time() + 60
     while time.time() < end:
         for pg in list(ctx.pages):
-            if "action=run" in (pg.url or "").lower():
-                try:
-                    pg.wait_for_load_state("load", timeout=30000)
-                except Exception:
-                    pass
-                html = pg.content()
-                if pg is not page:
-                    pg.close()
-                return html, page
+            for f in pg.frames:  # the report opens in a new tab, this tab, or the frame
+                if "action=run" in (f.url or "").lower():
+                    try:
+                        f.wait_for_load_state("load", timeout=30000)
+                    except Exception:
+                        pass
+                    html = f.content()
+                    if pg is not page:
+                        pg.close()
+                    return html, page
         live.tick(page)
         page.wait_for_timeout(500)
     return None, page
@@ -1857,26 +1882,28 @@ def _am_run_click(ctx, page, overrides):
 
 def am_run(ctx, page, task, form_url, what, overrides, url, fields, good):
     """Run an AgencyMatrix report: 1) the report form's own request, 2) if that doesn't
-    bring the report back, press RUN REPORT like a person. Returns (html or None, page, why)."""
-    if not _has_run_button(page):  # the last RUN REPORT left the form: open it again
+    bring the report back, click RUN REPORT like a person. Returns (html or None, page, why)."""
+    fr = _am_form_frame(page)
+    if not fr:  # the last RUN REPORT left the form: open it again
         page, err = _am_report_page(ctx, page, task, form_url, what)
         if err:
             return None, page, err
-    if not _has_run_button(page):
-        return None, page, f"the {what} form isn't on the screen ({page.url})"
+        fr = _am_form_frame(page)
+        if not fr:
+            return None, page, f"the {what} form isn't on the screen ({page.url})"
     try:
-        out = page.evaluate(AM_FORM_POST_JS, [overrides, url, fields])
+        out = fr.evaluate(AM_FORM_POST_JS, [overrides, url, fields])
     except Exception as e:
         out = {"status": 0, "html": "", "fromForm": False, "fields": [], "err": str(e)[:100]}
     if out.get("status") == 200 and good(out.get("html") or ""):
         return out["html"], page, None
     log(f"[am] {what}: direct request didn't bring the report back (HTTP {out.get('status')}, "
         f"form {'found' if out.get('fromForm') else 'not found'}, fields: "
-        f"{', '.join(out.get('fields') or [])[:300]}). Pressing RUN REPORT instead")
-    html, page = _am_run_click(ctx, page, overrides)
+        f"{', '.join(out.get('fields') or [])[:300]}). Clicking RUN REPORT instead")
+    html, page = _am_run_click(ctx, page, fr, overrides)
     if html and good(html):
         return html, page, None
-    return None, page, "the report didn't come back after pressing RUN REPORT"
+    return None, page, "the report didn't come back after clicking RUN REPORT"
 
 
 def run_report(ctx, page, task):
