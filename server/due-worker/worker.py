@@ -154,6 +154,7 @@ class Vault:
         if site_domain(host) == "agencymatrix.com" and os.getenv("MATRIX_LOGIN") and os.getenv("MATRIX_PASSWORD"):
             return {"user": os.environ["MATRIX_LOGIN"], "pass": os.environ["MATRIX_PASSWORD"], "item": "MATRIX_LOGIN"}
         self.load()
+        host = LOGIN_ALIAS.get(site_domain(host), host)
         host, dom = host.lower(), site_domain(host)
         best, score = None, -1.0
         for it in self.items:
@@ -235,6 +236,15 @@ GENERIC_WORDS = {"insurance", "company", "casualty", "mutual", "county", "group"
                  "general", "national", "american", "texas", "lloyds", "exchange", "managing", "corporation",
                  "underwriting", "underwriters", "specialty", "personal", "lines", "auto", "automobile"}
 
+# Sites whose sign-in should always use a specific Bitwarden login (by its website).
+# National General: always the main agency login, never the rewards one.
+# Add more on Railway: DUE_LOGIN_ALIAS='{"carrier.com": "login.carrier.com"}'
+LOGIN_ALIAS = {"natgenagency.com": "login.natgenagency.com", "natgenrewards.com": "login.natgenagency.com"}
+try:
+    LOGIN_ALIAS.update(json.loads(os.getenv("DUE_LOGIN_ALIAS") or "{}"))
+except Exception:
+    pass
+
 vault = Vault()
 
 
@@ -283,7 +293,11 @@ def _code_in_inbox(user, pw, since_ts, words):
             subject = str(email.header.make_header(email.header.decode_header(msg.get("Subject") or "")))
             body = _email_text(msg)
             hay = f"{msg.get('From')} {subject} {body}".lower()
-            if not any(w in hay for w in words):
+            # Some carriers' code emails have only generic words ("National General"): a code
+            # email that came in after we asked for it counts too
+            if not any(w in hay for w in words) and not (
+                    sent.timestamp() >= since_ts - 30 and
+                    re.search(r"verification|security code|one[- ]time|passcode|sign[- ]in code|login code|your code", hay)):
                 continue
             hit = re.search(r"(?<![\d$.,])(\d{6})(?![\d,])", f"{subject} {body}") or \
                 re.search(r"(?<![\d$.,])(\d{4,8})(?![\d,])", f"{subject} {body}")
@@ -297,6 +311,14 @@ def _code_in_inbox(user, pw, since_ts, words):
             pass
 
 
+def _wait_ticking(secs):
+    """Sleep, but keep the live view / Take control / Stop answering."""
+    end = time.time() + secs
+    while time.time() < end:
+        live.tick()
+        time.sleep(0.5)
+
+
 def email_code(since_ts, host, timeout=240, carrier=""):
     """Newest code this carrier emailed after since_ts, from any of our inboxes."""
     boxes = _code_inboxes()
@@ -307,7 +329,7 @@ def email_code(since_ts, host, timeout=240, carrier=""):
         {w for w in re.findall(r"[a-z]{4,}", (carrier or "").lower())} - GENERIC_WORDS)
     end = time.time() + timeout
     while time.time() < end:
-        time.sleep(6)
+        _wait_ticking(6)
         for user, pw in boxes:
             try:
                 code = _code_in_inbox(user, pw, since_ts, words)
@@ -380,7 +402,8 @@ def admin_code(host, carrier):
 
 # ---------------- Page helpers (run inside the page) ----------------
 MARK_JS = r"""() => {
-  const vis = (el) => el && el.offsetParent !== null && !el.disabled && el.getBoundingClientRect().width > 0;
+  const vis = (el) => !!el && !el.disabled && el.getClientRects().length > 0 &&
+    getComputedStyle(el).visibility !== "hidden" && el.getBoundingClientRect().width > 0;
   document.querySelectorAll("[data-tp]").forEach((e) => e.removeAttribute("data-tp"));
   const inputs = [...document.querySelectorAll("input")].filter(vis);
   const textish = inputs.filter((i) => /^(text|email|tel|number|)$/i.test(i.getAttribute("type") || ""));
@@ -421,7 +444,8 @@ MARK_JS = r"""() => {
 # pick email (the worker reads that inbox). If a code was already sent to a phone,
 # use the site's "try another way" / "email instead" link to switch to email.
 MFA_JS = r"""() => {
-  const vis = (el) => el && el.offsetParent !== null && !el.disabled && el.getBoundingClientRect().width > 0;
+  const vis = (el) => !!el && !el.disabled && el.getClientRects().length > 0 &&
+    getComputedStyle(el).visibility !== "hidden" && el.getBoundingClientRect().width > 0;
   document.querySelectorAll("[data-tpm]").forEach((e) => e.removeAttribute("data-tpm"));
   const text = (document.body && document.body.innerText || "").slice(0, 5000);
   const mfa = /verification code|security code|one[- ]time|passcode|2-step|two-step|two-factor|multi-?factor|\bmfa\b|verify (it'?s|that it'?s) you|verify your identity|confirm your identity|send (me )?(a |the )?code|receive (a |the |your )?(code|passcode)|how (would|do) you (like|want) to (receive|get|verify)|choose (a |your )?(verification )?(method|option)|delivery method/i;
@@ -931,7 +955,7 @@ def _wait_signed_in(page, frame, timeout=12000):
         live.tick(page)
         try:
             if page.url != url or not frame.evaluate(
-                    "() => [...document.querySelectorAll('input[type=password]')].some((i) => i.offsetParent !== null)"):
+                    "() => [...document.querySelectorAll('input[type=password]')].some((i) => i.getClientRects().length > 0)"):
                 break
         except Exception:
             break  # the frame went away: the page moved on
@@ -956,10 +980,32 @@ def _mfa(fr):
         return {"kind": None}
 
 
+LOGINISH_JS = r"""() => /log-?in|sign-?in|logon|auth|sso|identity|account/i.test(location.href + " " + document.title) ||
+  ((document.body && document.body.innerText) || "").trim().length < 200"""
+
+
+def _wait_for_login_form(page, secs=8):
+    """On a page that looks like a sign-in page but shows no form yet, wait for the form."""
+    try:
+        if not any(fr.evaluate(LOGINISH_JS) for fr in page.frames[:1]):
+            return False
+    except Exception:
+        return False
+    end = time.time() + secs
+    while time.time() < end:
+        live.tick(page)
+        page.wait_for_timeout(500)
+        fr, st = _login_frame(page)
+        if st["pass"] or st["user"] or st["otp"]:
+            return True
+    return False
+
+
 def sign_in_if_needed(page, host, carrier, home_host=None):
     """Handles login forms (also username-first and iframe ones), 'send code by email'
     choices and code boxes. Returns (error_or_None, signed_in_now)."""
     did, code_sent_at, pass_tries, user_only, switched = False, None, 0, 0, 0
+    waited = False
     for _ in range(8):
         fr, st = _login_frame(page)
         login_host = (urlparse(page.url).hostname or host or "").lower()
@@ -1041,7 +1087,16 @@ def sign_in_if_needed(page, host, carrier, home_host=None):
             if not code:
                 return f"{carrier}: verification code never arrived", did
             fr.evaluate(MARK_JS)
-            fr.locator("[data-tp=otp]").first.fill(code)
+            box = fr.locator("[data-tp=otp]")
+            if not box.count():
+                box = fr.locator("input[autocomplete=one-time-code]:visible, input[placeholder*=code i]:visible, "
+                                 "input[name*=code i]:visible, input[id*=code i]:visible")
+            if not box.count():
+                return f"{carrier}: got the code but couldn't find the box to type it in", did
+            box.first.click()
+            box.first.fill("")
+            box.first.press_sequentially(code, delay=random.randint(60, 120))
+            log(f"[code] typed the code into {login_host}")
             if fr.locator("[data-tp=remember]").count():
                 try:
                     fr.locator("[data-tp=remember]").first.check()
@@ -1052,6 +1107,10 @@ def sign_in_if_needed(page, host, carrier, home_host=None):
             _wait_signed_in(page, fr)
             continue
         else:
+            if not did and not waited:
+                waited = True
+                if _wait_for_login_form(page):  # the form was still loading
+                    continue
             return None, did
         settle(page, 3000)
     return f"Still on the sign-in page for {site_domain(urlparse(page.url).hostname or host)}", did

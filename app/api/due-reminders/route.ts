@@ -109,6 +109,17 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(data, { status: res.status });
   }
 
+  // Run button: pull today's AgencyMatrix report now
+  if (action === "run") {
+    const res = await fetch(`${ASTRAL}/reminders/run`, {
+      method: "POST",
+      headers: { "X-Office-Key": KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ by: String(by || "") }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return NextResponse.json(data, { status: res.status });
+  }
+
   // Put today's open checks back in the cloud browser's queue
   if (action === "recheck") {
     const res = await fetch(`${ASTRAL}/reminders/recheck`, {

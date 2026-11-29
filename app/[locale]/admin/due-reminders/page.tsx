@@ -9,6 +9,7 @@ import {
   RefreshCw,
   ExternalLink,
   Send,
+  Play,
 } from "lucide-react";
 import AdminShell from "../_components/AdminShell";
 import CodeGate from "../_components/CodeGate";
@@ -180,6 +181,39 @@ export default function DueRemindersPage() {
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't save");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // Run: pull today's AgencyMatrix due-date report now, then check the policies
+  const runNow = async () => {
+    if (
+      !confirm(
+        "Pull today's due-date report from AgencyMatrix and check the policies now?",
+      )
+    )
+      return;
+    let by = "";
+    try {
+      by =
+        JSON.parse(localStorage.getItem("admin_session") || "{}").username ||
+        "";
+    } catch {}
+    setBusyId("run");
+    setError("");
+    try {
+      const res = await fetch("/api/due-reminders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "run", by }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok)
+        throw new Error(data.detail || data.error || "Couldn't start");
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Couldn't start");
     } finally {
       setBusyId(null);
     }
@@ -377,31 +411,47 @@ export default function DueRemindersPage() {
               </p>
             )}
 
-            <div className="bg-white border border-gray-100 rounded-2xl p-4 mb-4 text-sm text-gray-600">
-              {run ? (
-                <>
-                  Run by <b className="text-gray-900">{run.computer}</b> ·{" "}
-                  <span
-                    className={
-                      run.status === "done"
-                        ? "text-green-700"
+            <div className="bg-white border border-gray-100 rounded-2xl p-4 mb-4 text-sm text-gray-600 flex items-center gap-3">
+              <div className="flex-1">
+                {run ? (
+                  <>
+                    Run by <b className="text-gray-900">{run.computer}</b> ·{" "}
+                    <span
+                      className={
+                        run.status === "done"
+                          ? "text-green-700"
+                          : run.status === "failed"
+                            ? "text-red-600"
+                            : "text-amber-700"
+                      }
+                    >
+                      {run.status === "done"
+                        ? "finished"
                         : run.status === "failed"
-                          ? "text-red-600"
-                          : "text-amber-700"
-                    }
-                  >
-                    {run.status === "done"
-                      ? "finished"
-                      : run.status === "failed"
-                        ? "stopped — will retry"
-                        : "running"}
-                  </span>
-                  {run.error && (
-                    <span className="text-red-600"> · {run.error}</span>
+                          ? "stopped — will retry"
+                          : "running"}
+                    </span>
+                    {run.error && (
+                      <span className="text-red-600"> · {run.error}</span>
+                    )}
+                  </>
+                ) : (
+                  "Hasn't run for this day."
+                )}
+              </div>
+              {isToday && (
+                <button
+                  onClick={runNow}
+                  disabled={busyId === "run"}
+                  className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 flex items-center gap-1"
+                >
+                  {busyId === "run" ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5" />
                   )}
-                </>
-              ) : (
-                "Hasn't run for this day."
+                  Run
+                </button>
               )}
             </div>
 
