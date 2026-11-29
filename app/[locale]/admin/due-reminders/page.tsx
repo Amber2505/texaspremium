@@ -8,6 +8,7 @@ import {
   Loader2,
   RefreshCw,
   ExternalLink,
+  Send,
 } from "lucide-react";
 import AdminShell from "../_components/AdminShell";
 import CodeGate from "../_components/CodeGate";
@@ -179,6 +180,37 @@ export default function DueRemindersPage() {
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't save");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // Test mode: really send the text this card would have sent
+  const sendNow = async (c: Check) => {
+    if (
+      !confirm(`Send this text to ${c.customer} at ${fmtPhone(c.phone)} now?`)
+    )
+      return;
+    let by = "";
+    try {
+      by =
+        JSON.parse(localStorage.getItem("admin_session") || "{}").username ||
+        "";
+    } catch {}
+    setBusyId(c._id);
+    setError("");
+    try {
+      const res = await fetch("/api/due-reminders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: c._id, action: "send_now", by }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok)
+        throw new Error(data.detail || data.error || "Couldn't send");
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Couldn't send");
     } finally {
       setBusyId(null);
     }
@@ -495,6 +527,25 @@ export default function DueRemindersPage() {
                           >
                             Carrier page <ExternalLink className="w-3 h-3" />
                           </a>
+                        )}
+                        {c.status === "would_send" && (
+                          <button
+                            onClick={() => sendNow(c)}
+                            disabled={busyId === c._id}
+                            className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-green-600 text-white hover:bg-green-700 disabled:opacity-50 flex items-center gap-1"
+                          >
+                            {busyId === c._id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Send className="w-3.5 h-3.5" />
+                            )}
+                            Send text
+                          </button>
+                        )}
+                        {c.status === "sent" && (
+                          <span className="px-2 text-xs font-semibold text-green-700">
+                            ✓ Sent
+                          </span>
                         )}
                         {c.status === "review" && (
                           <>

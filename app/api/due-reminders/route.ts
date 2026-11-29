@@ -159,7 +159,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(data, { status: res.status });
   }
 
-  if (!id || !["send", "skip"].includes(action)) {
+  if (!id || !["send", "skip", "send_now"].includes(action)) {
     return NextResponse.json({ error: "Bad request" }, { status: 400 });
   }
   const body = new URLSearchParams({
