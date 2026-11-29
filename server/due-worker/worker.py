@@ -17,6 +17,7 @@
 # finds is saved per site and reused with no AI.
 
 import email
+import html as htmllib
 import imaplib
 import base64
 import json
@@ -1885,6 +1886,13 @@ def _am_run_click(ctx, page, fr, overrides, good):
     return None, page
 
 
+def _html_text(h):
+    """The words of an HTML page as they read on screen (no tags, &nbsp; etc. turned into spaces)."""
+    t = re.sub(r"<(script|style)[\s\S]*?</\1>", " ", h or "", flags=re.I)
+    t = htmllib.unescape(re.sub(r"<[^>]+>", " ", t))
+    return re.sub(r"\s+", " ", t.replace("\xa0", " "))
+
+
 def am_run(ctx, page, task, form_url, what, overrides, url, fields, good):
     """Run an AgencyMatrix report: 1) the report form's own request, 2) if that doesn't
     bring the report back, click RUN REPORT like a person. Returns (html or None, page, why)."""
@@ -1900,13 +1908,14 @@ def am_run(ctx, page, task, form_url, what, overrides, url, fields, good):
         out = fr.evaluate(AM_FORM_POST_JS, [overrides, url, fields])
     except Exception as e:
         out = {"status": 0, "html": "", "fromForm": False, "fields": [], "err": str(e)[:100]}
-    if out.get("status") == 200 and good(out.get("html") or ""):
+    if out.get("status") == 200 and good(_html_text(out.get("html"))):
+        log(f"[am] {what}: report came back from the direct request")
         return out["html"], page, None
     log(f"[am] {what}: direct request didn't bring the report back (HTTP {out.get('status')}, "
         f"form {'found' if out.get('fromForm') else 'not found'}, fields: "
         f"{', '.join(out.get('fields') or [])[:300]}). Clicking RUN REPORT instead")
     html, page = _am_run_click(ctx, page, fr, overrides, good)
-    if html and good(html):
+    if html:  # already checked on the screen: right report, right date
         return html, page, None
     return None, page, "the report didn't come back after clicking RUN REPORT"
 
