@@ -60,10 +60,20 @@ def site_domain(host):
     return ".".join(parts[-2:]) if len(parts) >= 2 else (host or "").lower()
 
 
-def api(path, body):
-    r = requests.post(f"{ASTRAL}{path}", json=body, headers=HEADERS, timeout=90)
-    r.raise_for_status()
-    return r.json()
+def api(path, body, tries=4):
+    """POST to astral. While astral restarts (deploy: 503 / connection refused) wait and retry."""
+    for i in range(tries):
+        try:
+            r = requests.post(f"{ASTRAL}{path}", json=body, headers=HEADERS, timeout=90)
+            if r.status_code >= 500 and i < tries - 1:
+                time.sleep(5 * (i + 1))
+                continue
+            r.raise_for_status()
+            return r.json()
+        except (requests.ConnectionError, requests.Timeout):
+            if i == tries - 1:
+                raise
+            time.sleep(5 * (i + 1))
 
 
 # ---------------- Bitwarden ----------------
@@ -510,22 +520,44 @@ LIST_JS = r"""() => {
     text: (e.innerText || e.value || e.getAttribute("aria-label") || e.title || "").trim().slice(0, 40) }));
 }"""
 
-REPORT_JS = r"""async (day) => {
-  const form = new URLSearchParams({ territory: "21889", division: "23094", region: "22632", district: "69830",
-    "office[]": "0", customerType: "0", customerSubType: "0", sdate: day, sdateDateRange: "Date Range", edate: day,
-    orderBy: "DayDue|Day Due", language: "Any|Any", saveReportFrequency: "None", saveReportReportType: "HTML-Link" });
-  const res = await fetch("https://agents.agencymatrix.com/rptDueDate2.php?Action=Run", { method: "POST",
-    credentials: "include", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: form });
-  const html = await res.text();
-  if (res.ok && html.includes("Policy Due Dates") && /id=["']?sortable/.test(html)) return { ok: true, html };
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  const text = (doc.body ? doc.body.textContent : html).replace(/\s+/g, " ").trim();
-  // No policies due that day is a real answer, not a failure
-  if (res.ok && html.includes("Policy Due Dates") && /no (records|results|policies)|nothing to report/i.test(text))
-    return { ok: true, html: "" };
-  return { ok: false, error: res.ok ? "unexpected page" : `HTTP ${res.status}`, sample: text.slice(0, 300) };
+# AgencyMatrix reports: send the report form's own request, with every field the form has
+# today (an old hard-coded field list made AgencyMatrix answer with its home page).
+AM_FORM_POST_JS = r"""async ([overrides, fallbackUrl, fallbackFields]) => {
+  const f = [...document.querySelectorAll("form")].find((x) => x.querySelector("[name=sdate]"));
+  let url = fallbackUrl, body;
+  if (f) {
+    const fd = new FormData(f);
+    for (const [k, v] of Object.entries(overrides)) fd.set(k, v);
+    const act = f.getAttribute("action");
+    if (act && /\.php/i.test(act)) {
+      url = new URL(act, location.href).href;
+      if (!/Action=/i.test(url)) url += (url.includes("?") ? "&" : "?") + "Action=Run";
+    }
+    body = new URLSearchParams([...fd].filter(([, v]) => typeof v === "string"));
+  } else {
+    body = new URLSearchParams({ ...fallbackFields, ...overrides });
+  }
+  const res = await fetch(url, { method: "POST", credentials: "include",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" }, body });
+  return { status: res.status, html: await res.text(), fromForm: !!f,
+           fields: f ? [...new Set([...new FormData(f).keys()])] : [] };
 }"""
 
+SET_FIELDS_JS = r"""(o) => {
+  for (const [k, v] of Object.entries(o)) {
+    const el = document.querySelector(`input[name="${k}"]`);
+    if (!el) continue;
+    el.value = v;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+}"""
+
+DUE_URL = "https://agents.agencymatrix.com/rptDueDate2.php?Action=Run"
+DUE_FIELDS = {"territory": "21889", "division": "23094", "region": "22632", "district": "69830",
+              "office[]": "0", "customerType": "0", "customerSubType": "0", "sdateDateRange": "Date Range",
+              "orderBy": "DayDue|Day Due", "language": "Any|Any", "saveReportFrequency": "None",
+              "saveReportReportType": "HTML-Link"}
 
 # ---------------- Live view: the admin page watches this browser ----------------
 class Stopped(BaseException):
@@ -621,7 +653,7 @@ class Live:
                 body["screenshot"] = _shot(page)
                 self.last_shot = time.time()
         try:
-            r = api("/reminders/live", body)
+            r = api("/reminders/live", body, tries=1)  # never hold up a check for the live view
         except Exception:
             return  # astral not updated yet / network blip: never break a check over this
         was = self.watching
@@ -1634,8 +1666,10 @@ def cell_text(html):
 
 def parse_due_report(html):
     rows = []
-    pat = re.compile(r"<tr class=rc[34]>([\s\S]*?)</tr>(?:\s*<tr class='tablesorter-childRow'[^>]*>([\s\S]*?)</tr>)?")
-    td = re.compile(r"<td[^>]*>([\s\S]*?)</td>")
+    # Works on the raw report and on the page as the browser shows it (class="rc3")
+    pat = re.compile(r"<tr class=['\"]?rc[34]['\"]?[^>]*>([\s\S]*?)</tr>"
+                     r"(?:\s*<tr class=['\"]?tablesorter-childRow['\"]?[^>]*>([\s\S]*?)</tr>)?", re.I)
+    td = re.compile(r"<td[^>]*>([\s\S]*?)</td>", re.I)
     for m in pat.finditer(html):
         c = [cell_text(x) for x in td.findall(m.group(1))]
         if len(c) < 17:
@@ -1697,6 +1731,61 @@ def _am_guarded(ctx, page, task, what, work):
     return work(page)
 
 
+def _has_run_button(page):
+    try:
+        return bool(page.evaluate("() => /run\\s*report/i.test(document.body.innerText || '')"))
+    except Exception:
+        return False
+
+
+def _am_run_click(ctx, page, overrides):
+    """Like a person: fill in the dates, press RUN REPORT, read the report page that opens."""
+    live.say("Pressing RUN REPORT", page)
+    try:
+        page.evaluate(SET_FIELDS_JS, overrides)
+        page.get_by_text(re.compile(r"run\s*report", re.I)).last.click(timeout=10000)
+    except Exception as e:
+        log(f"[am] couldn't press RUN REPORT: {str(e)[:150]}")
+        return None, page
+    end = time.time() + 60
+    while time.time() < end:
+        for pg in list(ctx.pages):
+            if "action=run" in (pg.url or "").lower():
+                try:
+                    pg.wait_for_load_state("load", timeout=30000)
+                except Exception:
+                    pass
+                html = pg.content()
+                if pg is not page:
+                    pg.close()
+                return html, page
+        live.tick(page)
+        page.wait_for_timeout(500)
+    return None, page
+
+
+def am_run(ctx, page, task, form_url, what, overrides, url, fields, good):
+    """Run an AgencyMatrix report: 1) the report form's own request, 2) if that doesn't
+    bring the report back, press RUN REPORT like a person. Returns (html or None, page, why)."""
+    if not _has_run_button(page):  # the last RUN REPORT left the form: open it again
+        page, err = _am_report_page(ctx, page, task, form_url, what)
+        if err:
+            return None, page, err
+    try:
+        out = page.evaluate(AM_FORM_POST_JS, [overrides, url, fields])
+    except Exception as e:
+        out = {"status": 0, "html": "", "fromForm": False, "fields": [], "err": str(e)[:100]}
+    if out.get("status") == 200 and good(out.get("html") or ""):
+        return out["html"], page, None
+    log(f"[am] {what}: direct request didn't bring the report back (HTTP {out.get('status')}, "
+        f"form {'found' if out.get('fromForm') else 'not found'}, fields: "
+        f"{', '.join(out.get('fields') or [])[:300]}). Pressing RUN REPORT instead")
+    html, page = _am_run_click(ctx, page, overrides)
+    if html and good(html):
+        return html, page, None
+    return None, page, "the report didn't come back after pressing RUN REPORT"
+
+
 def run_report(ctx, page, task):
     def fail(why):
         log(f"[report] failed: {why}")
@@ -1712,19 +1801,20 @@ def run_report(ctx, page, task):
         by_target = {}
         for q in task["queries"]:
             live.say(f"Pulling the due-date report for {q['target']}", page)
-            out = page.evaluate(REPORT_JS, q["query"])
-            if not out.get("ok"):
-                log(f"[report] {q['target']}: {out.get('error')} {out.get('sample', '')}")
+            day = q["query"]
+            args = ({"sdate": day, "edate": day}, DUE_URL, DUE_FIELDS,
+                    lambda h, d=day: "Policy Due Dates By" in h and d in h)  # right report, right date
+            html, page, why = am_run(ctx, page, task, AM_DUE_PAGE, "Policy Due Dates", *args)
+            if html is None:
+                log(f"[report] {q['target']}: {why}")
                 res, page, _ = ask_for_help(
-                    ctx, page, task, f"The due-date report for {q['target']} didn't come back "
-                                     f"({out.get('error')}). Check the screen (sign in again if needed), "
-                                     "then press Let AI continue to try again.")
+                    ctx, page, task, f"The due-date report for {q['target']} didn't come back ({why}). "
+                                     "Check the screen (sign in again if needed), then press Let AI continue.")
                 if res in ("done", "resume"):
-                    page, _ = _am_report_page(ctx, page, task, AM_DUE_PAGE, "Policy Due Dates")
-                    out = page.evaluate(REPORT_JS, q["query"])
-                if not out.get("ok"):
-                    return "fail", f"Due-date report: {out.get('error')} {out.get('sample', '')[:120]}", page
-            rows = parse_due_report(out["html"]) if out["html"] else []
+                    html, page, why = am_run(ctx, page, task, AM_DUE_PAGE, "Policy Due Dates", *args)
+                if html is None:
+                    return "fail", f"Due-date report: {why}", page
+            rows = parse_due_report(html)
             log(f"[report] {q['target']}: {len(rows)} policies")
             by_target.setdefault(q["target"], []).extend(rows)
         return "ok", by_target, page
@@ -1746,16 +1836,15 @@ def run_report(ctx, page, task):
 # ---------------- Daily: Transaction Details -> Accounting ----------------
 # Same direct request the Transaction Details page sends; the HTML table is turned
 # into the same columns as the CSV and sent to the Accounting import.
-TX_JS = r"""async ([day, asof, url]) => {
-  const form = new URLSearchParams({ territory: "21889", division: "23094", region: "22632", district: "69830",
-    "office[]": "0", customerType: "0", customerSubType: "0", company: "0|- All Companies -",
-    dateType: "trandate|Transaction Date", sdate: day, sdateDateRange: "Date Range", edate: day,
-    adate: asof, adateDateRange: "Date Range", orderBy: "All|All", tranType: "All|All", status: "Any|Any Status",
-    carrier: "0|No", saveReportFrequency: "None", saveReportReportType: "HTML-Link" });
-  const res = await fetch(url || "https://agents.agencymatrix.com/rptTransDetail2.php?Action=Run", { method: "POST",
-    credentials: "include", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: form });
-  const html = await res.text();
-  if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+TX_URL = os.getenv("AM_TX_URL") or "https://agents.agencymatrix.com/rptTransDetail2.php?Action=Run"
+TX_FIELDS = {"territory": "21889", "division": "23094", "region": "22632", "district": "69830",
+             "office[]": "0", "customerType": "0", "customerSubType": "0", "company": "0|- All Companies -",
+             "dateType": "trandate|Transaction Date", "sdateDateRange": "Date Range", "adateDateRange": "Date Range",
+             "orderBy": "All|All", "tranType": "All|All", "status": "Any|Any Status", "carrier": "0|No",
+             "saveReportFrequency": "None", "saveReportReportType": "HTML-Link"}
+
+# Turns the Transaction Detail report into the same columns as the CSV
+TX_PARSE_JS = r"""(html) => {
   const doc = new DOMParser().parseFromString(html, "text/html");
   const clean = (t) => (t || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
   let headers = null;
@@ -1774,7 +1863,6 @@ TX_JS = r"""async ([day, asof, url]) => {
       if (cells.length !== h.length || cells.join("") === h.join("")) continue;
       const row = {};
       h.forEach((name, i) => { if (name) row[name] = cells[i]; });
-      // A voided receipt may only be shown with strike-through: mark it like the CSV does
       if (tr.querySelector("s, strike, del") || /line-through/.test(tr.getAttribute("style") || "")) row._void = "VOIDED";
       rows.push(row);
     }
@@ -1807,8 +1895,15 @@ def run_txreport(ctx, page, task):
         except Exception:  # no time-zone data: Central time without daylight saving is close enough here
             asof = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=-6))).strftime("%m/%d/%Y")
         live.say(f"Pulling Transaction Details for {day}", page)
-        out = _am_guarded(ctx, page, task, "Transaction Details",
-                          lambda pg: pg.evaluate(TX_JS, [day, asof, os.getenv("AM_TX_URL", "")]))
+        def work(pg):
+            html, pg, why = am_run(ctx, pg, task, AM_TX_PAGE, "Transaction Detail",
+                                   {"sdate": day, "edate": day, "adate": asof}, TX_URL, TX_FIELDS,
+                                   lambda h: "Transaction Detail - " in h and day in h)
+            if html is None:
+                return {"ok": False, "error": why}
+            return pg.evaluate(TX_PARSE_JS, html)
+
+        out = _am_guarded(ctx, page, task, "Transaction Details", work)
         if not out.get("ok"):
             log(f"[tx] {day}: {out.get('error')} {out.get('sample', '')}")
             return done(False, error=out.get("error", "")[:200])
