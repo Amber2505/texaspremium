@@ -206,7 +206,7 @@ class Vault:
         if not best:
             return None
         return {"user": best["login"].get("username") or "", "pass": best["login"]["password"],
-                "item": best.get("name")}
+                "item": best.get("name"), "fields": _bw_fields(best)}
 
     def site_for(self, names):
         """The carrier's agent site from Bitwarden, matched by carrier name words
@@ -233,10 +233,12 @@ class Vault:
                 best, score = uris[0].split("?")[0].split("#")[0], s
         return best
 
+
 def _bw_fields(item):
     """Bitwarden custom fields on a login (Agent Code, Producer #...) as {label: value}."""
     return {f["name"].strip(): str(f["value"]) for f in (item.get("fields") or [])
             if f.get("type") in (0, 1) and (f.get("name") or "").strip() and f.get("value")}
+
 
 GENERIC_WORDS = {"insurance", "company", "casualty", "mutual", "county", "group", "agency", "services",
                  "general", "national", "american", "texas", "lloyds", "exchange", "managing", "corporation",
@@ -879,6 +881,7 @@ def human_type(loc, text):
             time.sleep(random.uniform(0.3, 0.8))
             pause_at += random.randint(4, 9)
 
+
 def fill_extra_fields(fr, cred):
     """Fill sign-in boxes beyond username/password from the Bitwarden login's custom
     fields of the same name. Returns the boxes it couldn't fill (no matching field)."""
@@ -899,6 +902,7 @@ def fill_extra_fields(fr, cred):
     if out["missing"]:
         log(f"[login] sign-in also asks for: {', '.join(out['missing'])} (no matching custom field in Bitwarden)")
     return out["missing"]
+
 
 def click_or_enter(page, sel, field_sel):
     if page.locator(sel).count():
@@ -1272,7 +1276,7 @@ def sign_in_if_needed(page, host, carrier, home_host=None):
 # Like a person would: search the policy number, open it, click to the billing page.
 # What worked is saved per site and replayed with no AI; AI only runs again when
 # the saved steps stop working.
-OBSERVE_JS = r"""() => {
+OBSERVE_JS = r"""(start) => {
   const vis = (el) => {
     if (!el || el.disabled || !el.getClientRects().length) return false;
     const r = el.getBoundingClientRect(), s = getComputedStyle(el);
@@ -1281,7 +1285,8 @@ OBSERVE_JS = r"""() => {
   document.querySelectorAll("[data-tpi]").forEach((e) => e.removeAttribute("data-tpi"));
   const els = [...document.querySelectorAll("input, button, select, textarea, a, [role=button], [role=tab], [role=link], [role=menuitem], [onclick]")]
     .filter(vis).filter((e) => !(e.tagName === "INPUT" && /^hidden$/i.test(e.type || ""))).slice(0, 160);
-  const out = els.map((e, i) => {
+  const out = els.map((e, k) => {
+    const i = start + k;  // numbers keep counting across frames
     e.setAttribute("data-tpi", String(i));
     const sel = e.tagName === "SELECT";
     const secret = e.tagName === "INPUT" && /^password$/i.test(e.type || "");
@@ -1344,18 +1349,53 @@ FIND_JS = r"""(d) => {
 }"""
 
 
+def _observe(page):
+    """Numbered buttons/links/boxes from the page AND every frame in it, plus all the text."""
+    obs, n = None, 0
+    for fr in page.frames:
+        try:
+            o = fr.evaluate(OBSERVE_JS, n)
+        except Exception:
+            continue
+        if obs is None:
+            obs = o
+        else:
+            obs["elements"] += o["elements"]
+        n += len(o["elements"])
+        if n >= 220:
+            break
+    obs = obs or {"url": page.url, "title": "", "elements": []}
+    obs["text"] = _page_text(page)[:3500]
+    return obs
+
+
+def _tpi(page, i):
+    """The element with number i, in whichever frame it's in."""
+    for fr in page.frames:
+        try:
+            loc = fr.locator(f'[data-tpi="{i}"]')
+            if loc.count():
+                return loc.first
+        except Exception:
+            continue
+    return page.locator(f'[data-tpi="{i}"]').first
+
+
 def _ai_shot(page):
-    """Screenshot with the number tags on, for the AI to look at."""
+    """Screenshot with the number tags on (in frames too), for the AI to look at."""
+    def marks(on):
+        for fr in page.frames:
+            try:
+                fr.evaluate(MARKS_JS, on)
+            except Exception:
+                pass
     try:
-        page.evaluate(MARKS_JS, True)
+        marks(True)
         return base64.b64encode(page.screenshot(type="jpeg", quality=70)).decode()
     except Exception:
         return ""
     finally:
-        try:
-            page.evaluate(MARKS_JS, False)
-        except Exception:
-            pass
+        marks(False)
 
 
 def ai_next_action(policy, names, obs, history, hints="", shot=""):
@@ -1467,15 +1507,15 @@ def _ai_login(page, act, by_i, host, carrier):
     if missing:
         log(f"[login] {site_domain(login_host)}: no Bitwarden field for {', '.join(missing)}")
     if u:
-        human_type(page.locator(f'[data-tpi="{u["i"]}"]').first, cred["user"])
+        human_type(_tpi(page, u["i"]), cred["user"])
         time.sleep(random.uniform(0.5, 1.1))
     if p:
-        human_type(page.locator(f'[data-tpi="{p["i"]}"]').first, cred["pass"])
+        human_type(_tpi(page, p["i"]), cred["pass"])
         time.sleep(random.uniform(0.4, 0.9))
     if s:
-        human_click(page.locator(f'[data-tpi="{s["i"]}"]').first)
+        human_click(_tpi(page, s["i"]))
     else:
-        page.locator(f'[data-tpi="{(p or u)["i"]}"]').first.press("Enter")
+        _tpi(page, (p or u)["i"]).press("Enter")
     log(f"[login] {site_domain(login_host)}: signed in where the AI pointed ({cred['item']})")
     settle(page, 5000)
     return None
@@ -1510,9 +1550,16 @@ def _do_step(ctx, page, step, policy):
     elif step["do"] == "back":
         page.go_back(wait_until="domcontentloaded", timeout=30000)
     else:
-        if not page.evaluate(FIND_JS, {**step["target"], "policy": policy}):
+        loc = None
+        for fr in page.frames:  # the button may be inside a frame
+            try:
+                if fr.evaluate(FIND_JS, {**step["target"], "policy": policy}):
+                    loc = fr.locator("[data-tp=r]").first
+                    break
+            except Exception:
+                continue
+        if loc is None:
             raise RuntimeError(f"step target not found: {step['target']}")
-        loc = page.locator("[data-tp=r]").first
         if step["do"] == "select":
             loc.select_option(label=step["option"])
         elif step["do"] == "type":
@@ -1596,6 +1643,7 @@ _help_snooze_until = 0.0
 POINT_JS = r"""([x, y]) => {
   let el = document.elementFromPoint(x, y);
   if (!el) return null;
+  if (el.tagName === "IFRAME" || el.tagName === "FRAME") return { frame: true };  // look inside it
   el = el.closest("a, button, input, select, textarea, label, [role=button], [role=tab], [role=link], [role=menuitem], [onclick], tr, li");
   if (!el) return null;  // clicked empty space: do it, but don't save it as a step
   const sel = el.tagName === "SELECT";
@@ -1627,6 +1675,37 @@ FOCUS_JS = r"""() => {
   return { tag: el.tagName.toLowerCase(), id: el.id || "", name: el.getAttribute("name") || "",
     placeholder: el.placeholder || "", text: "", secret: (el.type || "").toLowerCase() === "password" };
 }"""
+
+
+def _point(page, x, y):
+    """What you clicked at (x, y), looking inside frames too (the button, not 'the frame')."""
+    desc = page.evaluate(POINT_JS, [x, y])
+    if not (desc and desc.get("frame") is True and len(desc) == 1):
+        return desc
+    for fr in page.frames[1:]:
+        try:
+            box = fr.frame_element().bounding_box()
+        except Exception:
+            continue
+        if box and box["x"] <= x <= box["x"] + box["width"] and box["y"] <= y <= box["y"] + box["height"]:
+            d = fr.evaluate(POINT_JS, [x - box["x"], y - box["y"]])
+            if d and len(d) > 1:
+                d["frame"] = True
+                return d
+            return None
+    return None
+
+
+def _on_login(page):
+    """A password box is showing (page or frame): this step is part of signing in."""
+    for fr in page.frames:
+        try:
+            if fr.evaluate("() => [...document.querySelectorAll('input[type=password]')]"
+                           ".some((i) => i.getClientRects().length > 0)"):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _shot(page):
@@ -1681,7 +1760,8 @@ def _help_loop(ctx, page, task, question, forced):
             try:
                 if t == "click":
                     x, y = float(a["x"]), float(a["y"])
-                    desc = page.evaluate(POINT_JS, [x, y])
+                    desc = _point(page, x, y)
+                    login_now = _on_login(page)
                     if desc and desc.get("options") is not None:
                         # A dropdown's list is drawn outside the page, so it never shows in the
                         # screenshot: send its options to the admin page to pick from instead
@@ -1695,7 +1775,7 @@ def _help_loop(ctx, page, task, question, forced):
                     page.mouse.move(x - 3, y - 2)
                     page.mouse.click(x, y, delay=random.randint(30, 70))
                     if desc and (desc["id"] or desc["name"] or desc["placeholder"] or desc["text"]):
-                        st = {"do": "click", "target": desc}
+                        st = {"do": "click", "target": desc, "login": login_now}
                         if policy and _norm_js(policy) in _norm_js(desc["text"]):
                             st["target"] = {**desc, "id": "", "text": "{policy}"}
                         steps.append(st)
@@ -1722,7 +1802,7 @@ def _help_loop(ctx, page, task, question, forced):
                     if focused and not focused.pop("secret", False):
                         prev = steps[-1] if steps and steps[-1]["do"] == "type" and steps[-1]["target"] == focused else None
                         full = (prev["text"] if prev and prev["text"] != "{policy}" else (policy if prev else "")) + text
-                        st = {"do": "type", "target": focused,
+                        st = {"do": "type", "target": focused, "login": _on_login(page),
                               "text": "{policy}" if policy and _norm_js(full) == _norm_js(policy) else full}
                         if prev:
                             steps[-1] = st
@@ -1777,6 +1857,103 @@ def _help_loop(ctx, page, task, question, forced):
     return "timeout", page, steps
 
 
+# ---------------- Lessons: what people (and the AI) did on each site ----------------
+# Every help session and every AI run that reached the policy is saved in astral
+# (Carriers page > Learned). The AI is shown the last few as examples, and the newest
+# one that works for any policy is replayed with no AI. Delete a wrong one there.
+_lesson_cache = {}
+
+
+def _lessons(site):
+    hit = _lesson_cache.get(site)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    try:
+        out = api("/reminders/lessons", {"site": site}, tries=2)
+    except Exception as e:
+        log(f"[learn] couldn't load lessons for {site}: {str(e)[:100]}")
+        out = None
+    _lesson_cache[site] = (time.time(), out)
+    return out
+
+
+def _saved_steps(site, key):
+    les = _lessons(site)
+    if les is None:  # astral unreachable: use the copy on this disk
+        return recipes().get(site, {}).get(key)
+    return (les.get("replay") or {}).get(key)
+
+
+def _step_words(s):
+    t = s.get("target") or {}
+    what = t.get("text") or t.get("placeholder") or t.get("name") or t.get("id") or "?"
+    if what == "{policy}":
+        what = "the result showing the policy number"
+    where = (" (on the sign-in page)" if s.get("login") else "") + (" (inside a frame)" if t.get("frame") else "")
+    if s.get("do") == "type":
+        txt = ("the policy number" if s.get("text") == "{policy}" else
+               "the sign-in details" if s.get("login") else repr(s.get("text")))
+        return f"typed {txt} into {what!r}" + (" and pressed Enter" if s.get("enter") else "") + where
+    if s.get("do") == "click":
+        return f"clicked {what!r}{where}"
+    if s.get("do") == "select":
+        return f"picked {s.get('option')!r} in {what!r}{where}"
+    if s.get("do") == "goto":
+        return f"went to {s.get('url')}"
+    return "went back"
+
+
+def _lessons_text(site):
+    les = _lessons(site) or {}
+    out = []
+    for n, l in enumerate(les.get("examples") or [], 1):
+        who = "a person did it" if l.get("by") == "person" else "the AI did it"
+        lines = [f"  {k}. {_step_words(s)}" for k, s in enumerate(l.get("steps") or [], 1)]
+        out.append(f"Time {n} ({who}, and it worked):\n" + "\n".join(lines))
+    if not out:
+        return ""
+    return ("How this was done on this site before. Do it the same way (the page may look a little "
+            "different, and use the policy number you were given):\n" + "\n\n".join(out))
+
+
+def _save_lesson(site, policy, steps, by, worked, replay=False, key="agent"):
+    if not site or not steps:
+        return
+    clean = []
+    for s in steps:
+        s = json.loads(json.dumps(s))
+        if s.get("login") and s.get("do") == "type":
+            s["text"] = ""  # never keep what was typed on a sign-in page
+        clean.append(s)
+    try:
+        api("/reminders/lesson", {"site": site, "policy": policy, "steps": clean[:40], "by": by,
+                                  "worked": bool(worked), "replay": bool(replay), "key": key}, tries=2)
+        log(f"[learn] {site}: saved {len(clean)} steps ({by}{', replayable' if replay else ''})")
+    except Exception as e:
+        log(f"[learn] couldn't save the lesson for {site}: {str(e)[:100]}")
+    _lesson_cache.pop(site, None)
+
+
+def _migrate_recipes():
+    """One time: send the steps learned before (recipes.json) to astral as lessons."""
+    data = recipes()
+    if data.get("_migrated"):
+        return
+    n = 0
+    for site, keys in data.items():
+        if site.startswith("_") or not isinstance(keys, dict):
+            continue
+        for key in ("agent", "agent_after_lookup"):
+            if isinstance(keys.get(key), list) and keys[key]:
+                _save_lesson(site, "", keys[key], "saved", True, replay=True, key=key)
+                n += 1
+    data["_migrated"] = True
+    os.makedirs(DATA, exist_ok=True)
+    with open(RECIPES, "w") as f:
+        json.dump(data, f, indent=1)
+    log(f"[learn] moved {n} saved step lists to astral")
+
+
 def _portal_memory(names):
     return (recipes().get("_portals") or {}).get(_norm_js(names[0])) if names else None
 
@@ -1829,15 +2006,10 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         err, _ = sign_in_if_needed(page, host, carrier, home_host=host)
         check_down(page)
     if err:
-        res, page, _ = ask_for_help(ctx, page, task, f"{err}. Please sign in on the screen "
-                                                     f"(or fix it in Bitwarden and press Skip), then press "
-                                                     f"Let AI continue.")
-        if res not in ("done", "resume"):
-            return {"error": err, **read_page(page)}
-        helped = True
+        log(f"[agent] {site}: {err}. The AI will look at the screen and try to sign in")
     if not task.get("here"):
         home = page.url
-        saved = recipes().get(site, {}).get(recipe_key)
+        saved = None if err else _saved_steps(site, recipe_key)
 
     # 1) Saved steps for this site: no AI
     if saved:
@@ -1861,6 +2033,8 @@ def run_agent(ctx, page, task, recipe_key="agent"):
 
     # 2) AI drives the site, one action at a time; a person helps when it's stuck
     cur, history, steps = page, [], []
+    ai_signin = 0
+    lessons = _lessons_text(site)
     for _round in range(int(os.getenv("DUE_AGENT_ROUNDS", "4"))):  # AI, a person helps, AI again...
         stuck, took = None, False
         for _ in range(int(os.getenv("DUE_AGENT_MAX_STEPS", "25"))):
@@ -1869,6 +2043,11 @@ def run_agent(ctx, page, task, recipe_key="agent"):
             live.say(f"AI is looking for policy {policy}" + (f" · last: {history[-1]}" if history else ""), cur)
             live.defer = True  # from here a Take control waits for this step to be recorded
             err, _ = sign_in_if_needed(cur, (urlparse(cur.url).hostname or host), carrier, home_host=host)
+            if err and ai_signin < 2:  # let the AI look at the screen and sign in before asking you
+                ai_signin += 1
+                history.append(f"(the automatic sign-in didn't work: {err[:120]}. Look at the screen and sign in "
+                               "with login, clicking whatever the site needs first)")
+                err = None
             if err:
                 res, cur, _ = ask_for_help(ctx, cur, task, f"{err}. Please sign in on the screen, "
                                                            "then press Let AI continue.")
@@ -1879,11 +2058,10 @@ def run_agent(ctx, page, task, recipe_key="agent"):
             if _on_policy_page(cur, policy):
                 break
             time.sleep(random.uniform(1.0, 2.5))  # look at the page like a person before acting
-            obs = cur.evaluate(OBSERVE_JS)
-            obs["text"] = _page_text(cur)[:3500]  # include text inside frames
+            obs = _observe(cur)
             shot = _ai_shot(cur)
             act = _ai_wait(cur, ai_next_action, policy, names, obs, history,
-                           "\n".join(filter(None, [site_hints(cur.url), *task.get("_hints_given", [])])), shot)
+                           "\n".join(filter(None, [site_hints(cur.url), *task.get("_hints_given", []), lessons])), shot)
             kind = act.get("action")
             by_i = {e["i"]: e for e in obs["elements"]}
             log(f"[agent] {site}: AI -> {json.dumps(act)[:160]}")
@@ -1936,7 +2114,7 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 history.append(f"{kind} [{el['i']}] {el['text'] or el['placeholder'] or el['name']!r}"
                                + (f" text={text!r}" if kind == "type" else ""))
                 try:
-                    loc = cur.locator(f'[data-tpi="{el["i"]}"]').first
+                    loc = _tpi(cur, el["i"])
                     before = len(ctx.pages)
                     time.sleep(random.uniform(0.4, 1.2))  # people pause before acting
                     if kind == "type":
@@ -1962,7 +2140,7 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 history.append(f"select [{el['i']}] {el['aria'] or el['name'] or el['id']!r} -> {opt!r}")
                 try:
                     time.sleep(random.uniform(0.4, 1.0))
-                    cur.locator(f'[data-tpi="{el["i"]}"]').first.select_option(label=opt)
+                    _tpi(cur, el["i"]).select_option(label=opt)
                     settle(cur, 2500)
                 except Exception as e:
                     history.append(f"  -> failed: {str(e)[:80]}")
@@ -2014,16 +2192,20 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         history.append("(a person helped with the steps above; continue from this page)")
         log(f"[agent] {site}: you helped with {len(hsteps)} steps, AI continues")
 
-    if steps and (_on_policy_page(cur, policy) or helped):
-        # Save the steps with the policy number as a placeholder, so the next policy
-        # on this site needs no AI and no help. Only steps that work for any policy:
-        # ones that use the policy number, or (starting from a policy page) generic
-        # clicks like the Billing tab.
+    reached = _on_policy_page(cur, policy)
+    if steps and (reached or helped):
+        # Replayed next time with no AI: the steps after signing in, with the policy number
+        # as a placeholder, when they work for any policy (they use the policy number, or
+        # they start from a policy page, like clicking the Billing tab)
+        replay_steps = [st for st in steps if not st.get("login")]
         uses_policy = any(st.get("text") == "{policy}" or (st.get("target") or {}).get("text") == "{policy}"
-                          for st in steps)
-        if uses_policy or recipe_key == "agent_after_lookup":
-            save_recipe(site, recipe_key, steps)
-            log(f"[agent] {site}: learned {len(steps)} steps{' (with help)' if helped else ''}")
+                          for st in replay_steps)
+        replay = bool(replay_steps) and (uses_policy or recipe_key == "agent_after_lookup")
+        if replay:
+            save_recipe(site, recipe_key, replay_steps)
+        # Every run that got there (with your help or not) is an example for the AI next time
+        _save_lesson(site, policy, steps, "person" if helped else "AI", True,
+                     replay=replay and recipe_key != "_resumed", key=recipe_key)
     live.say(f"Reading policy {policy}'s billing", cur)
     open_billing_tab(cur)
     out = read_page(cur)
@@ -2581,11 +2763,14 @@ def take_over(ctx, task):
                          recipe_key="_resumed")
     if res != "done":
         return {"error": "Taken over from the admin page and not finished", **read_page(page)}
-    if steps and task.get("mode") == "agent" and any(
-            st.get("text") == "{policy}" or (st.get("target") or {}).get("text") == "{policy}" for st in steps):
+    if steps:
         site = site_domain(urlparse(steps[0].get("url") or page.url).hostname or "")
-        save_recipe(site, "agent", steps)
-        log(f"[agent] {site}: learned {len(steps)} steps from you")
+        replay_steps = [st for st in steps if not st.get("login")]
+        replay = task.get("mode") == "agent" and any(
+            st.get("text") == "{policy}" or (st.get("target") or {}).get("text") == "{policy}" for st in replay_steps)
+        if replay:
+            save_recipe(site, "agent", replay_steps)
+        _save_lesson(site, policy, steps, "person", True, replay=replay, key="agent")
     return read_page(page)
 
 
@@ -2621,6 +2806,10 @@ def main():
             vault.load(force=True)  # say right away whether Bitwarden works
         except Exception as e:
             log(f"[vault] NOT WORKING: {e}")
+        try:
+            _migrate_recipes()
+        except Exception as e:
+            log(f"[learn] couldn't move saved steps: {e}")
         while True:
             busy = False
             if live.hold:  # Paused from the admin page
