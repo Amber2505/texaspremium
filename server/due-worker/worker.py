@@ -228,7 +228,9 @@ class Vault:
             if re.search(r"agent|producer|portal", hay):
                 s += 0.5
             if s > score:
-                best, score = uris[0], s
+                # Saved addresses are often one-time sign-in links (?state=…&nonce=…) that
+                # expire: keep just the page
+                best, score = uris[0].split("?")[0].split("#")[0], s
         return best
 
 
@@ -620,6 +622,27 @@ def check_down(page):
         raise SiteDown(f"{site} is down for now ('{line}')")
 
 
+# Agent sign-in pages for carriers whose site sends a signed-out visitor to the INSURED
+# login. Add more on Railway: DUE_SITE_LOGIN='{"carrier.com": "https://..."}'
+SITE_LOGIN = {"connectinsurance.com": "https://tx.connectinsurance.com/portal/security/login/prod"}
+try:
+    SITE_LOGIN.update(json.loads(os.getenv("DUE_SITE_LOGIN") or "{}"))
+except Exception:
+    pass
+INSURED_RE = re.compile(r"/insd\b|/insured|/policyholder|/customer-?portal|/my-?account", re.I)
+
+
+def _leave_insured_site(page):
+    """Landed on the customer (insured) site: go to the agent sign-in page instead."""
+    site = site_domain(urlparse(page.url).hostname or "")
+    if site in SITE_LOGIN and INSURED_RE.search(urlparse(page.url).path or ""):
+        log(f"[login] {site}: that's the insured site, going to the agent sign-in")
+        page.goto(SITE_LOGIN[site], wait_until="domcontentloaded", timeout=45000)
+        settle(page)
+        return True
+    return False
+
+
 def open_site(page, url):
     """page.goto that turns 'site down' into SiteDown instead of a review card."""
     site = site_domain(urlparse(url).hostname or "")
@@ -633,6 +656,7 @@ def open_site(page, url):
     if resp is not None and resp.status >= 500:
         raise SiteDown(f"{site} returned error {resp.status}")
     settle(page)
+    _leave_insured_site(page)
     check_down(page)
 
 
@@ -763,9 +787,53 @@ def settle(page, ms=4000):
         page.wait_for_timeout(int(min(left, LIVE_EVERY) * 1000))
 
 
+_mouse = [random.randint(200, 900), random.randint(150, 600)]
+
+
+def _human_move(page, x, y):
+    """Glide the mouse to (x, y) on a slightly curved path, like a hand."""
+    sx, sy = _mouse
+    cx = (sx + x) / 2 + random.uniform(-80, 80)
+    cy = (sy + y) / 2 + random.uniform(-60, 60)
+    steps = random.randint(14, 26)
+    for i in range(1, steps + 1):
+        t = i / steps
+        px = (1 - t) ** 2 * sx + 2 * (1 - t) * t * cx + t ** 2 * x
+        py = (1 - t) ** 2 * sy + 2 * (1 - t) * t * cy + t ** 2 * y
+        page.mouse.move(px, py)
+        time.sleep(random.uniform(0.006, 0.02))
+    _mouse[0], _mouse[1] = x, y
+
+
+def human_click(loc):
+    """Move to the element, pause, press, release. Falls back to a normal click."""
+    try:
+        loc.scroll_into_view_if_needed(timeout=5000)
+        box = loc.bounding_box()
+    except Exception:
+        box = None
+    if not box:
+        return loc.click()
+    page = loc.page
+    x = box["x"] + box["width"] * random.uniform(0.3, 0.7)
+    y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
+    _human_move(page, x, y)
+    time.sleep(random.uniform(0.08, 0.25))
+    page.mouse.down()
+    time.sleep(random.uniform(0.04, 0.12))
+    page.mouse.up()
+
+
+def human_type(loc, text):
+    """Click into the box and type key by key at a person's pace."""
+    human_click(loc)
+    loc.fill("")
+    loc.press_sequentially(text, delay=random.randint(55, 130))
+
+
 def click_or_enter(page, sel, field_sel):
     if page.locator(sel).count():
-        page.locator(sel).first.click()
+        human_click(page.locator(sel).first)
     elif field_sel and page.locator(field_sel).count():
         page.locator(field_sel).first.press("Enter")
 
@@ -792,6 +860,16 @@ def read_page(page):
     """All the text on the page, including parts you'd have to scroll to and
     boxes inside frames (Apollo's Coverage Summary, for example)."""
     try:
+        # Billing boxes often load a few seconds after the page: wait for them (up to 6s)
+        end = time.time() + 6
+        while time.time() < end:
+            try:
+                if BILLING_RE.search(page.evaluate("() => (document.body && document.body.innerText) || ''") or ""):
+                    break
+            except Exception:
+                break
+            live.tick(page)
+            page.wait_for_timeout(500)
         for fr in page.frames:
             try:
                 fr.evaluate(SCROLL_ALL_JS)
@@ -1026,9 +1104,10 @@ def sign_in_if_needed(page, host, carrier, home_host=None):
                 if user_only > 2:
                     return f"Sign-in to {site_domain(login_host)} won't take the username ({cred['item']})", did
             if st["user"]:
-                fr.locator("[data-tp=user]").first.fill(cred["user"])
+                human_type(fr.locator("[data-tp=user]").first, cred["user"])
             if st["pass"]:
-                fr.locator("[data-tp=pass]").first.fill(cred["pass"])
+                time.sleep(random.uniform(0.3, 0.8))
+                human_type(fr.locator("[data-tp=pass]").first, cred["pass"])
                 pass_tries += 1
             if fr.locator("[data-tp=remember]").count():
                 try:
@@ -1141,7 +1220,9 @@ OBSERVE_JS = r"""() => {
 POLICY_PAGE_JS = r"""(policy) => {
   const norm = (s) => (s || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
   const text = document.body && document.body.innerText || "";
-  return norm(text).includes(norm(policy)) &&
+  const base = norm((policy || "").replace(/[-\s]\d{2,4}\s*$/, ""));
+  const t = norm(text);
+  return (t.includes(norm(policy)) || (base.length >= 6 && t.includes(base))) &&
     /amount due|next amount due|payment due|next due|due date|due on|amount outstanding|outstanding invoice|invoice due|current due|minimum due|balance due|past due|installment|next payment|last payment|amount owed/i.test(text);
 }"""
 
@@ -1247,7 +1328,7 @@ def _do_step(ctx, page, step, policy):
             if step.get("enter"):
                 loc.press("Enter")
         else:
-            loc.click()
+            human_click(loc)
     settle(page, 3000)
     if len(ctx.pages) > before:
         newest = ctx.pages[-1]
@@ -1267,6 +1348,13 @@ def _marked_labels(url):
     return out
 
 
+def _policy_in(policy, text):
+    """The policy number is on the page, with or without its ending (AIM25351304 vs AIM25351304-00)."""
+    t, p = _norm_js(text), _norm_js(policy)
+    base = _norm_js(re.sub(r"[-\s]\d{2,4}\s*$", "", (policy or "").strip()))
+    return bool(p) and (p in t or (len(base) >= 6 and base in t))
+
+
 def _on_policy_page(page, policy):
     try:
         if page.evaluate(POLICY_PAGE_JS, policy):
@@ -1274,7 +1362,7 @@ def _on_policy_page(page, policy):
         labels = _marked_labels(page.url)
         if labels:
             text = page.evaluate("() => (document.body && document.body.innerText || '')") or ""
-            return _norm_js(policy) in _norm_js(text) and any(l.lower() in text.lower() for l in labels)
+            return _policy_in(policy, text) and any(l.lower() in text.lower() for l in labels)
         return False
     except Exception:
         return False
@@ -1286,7 +1374,7 @@ BILLING_RE = re.compile(r"amount due|next amount due|payment due|next due|due da
 
 def shows_billing(result, policy):
     text = result.get("text") or ""
-    return bool(policy) and _norm_js(policy) in _norm_js(text) and bool(BILLING_RE.search(text))
+    return bool(policy) and _policy_in(policy, text) and bool(BILLING_RE.search(text))
 
 
 SIGNIN_TROUBLE = re.compile(r"bitwarden|rejected|code|authenticator", re.I)
@@ -1617,14 +1705,11 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                     before = len(ctx.pages)
                     time.sleep(random.uniform(0.4, 1.2))  # people pause before acting
                     if kind == "type":
-                        loc.click()
-                        loc.fill("")
-                        loc.press_sequentially(text, delay=random.randint(50, 110))
+                        human_type(loc, text)
                         if act.get("enter"):
                             loc.press("Enter")
                     else:
-                        loc.hover()
-                        loc.click(delay=random.randint(40, 120))
+                        human_click(loc)
                     settle(cur, 3000)
                     if len(ctx.pages) > before:
                         cur = ctx.pages[-1]
@@ -2153,7 +2238,7 @@ def run_policy(ctx, page, task):
         if not done:
             return {"error": "Couldn't find the policy search box", **read_page(page)}
         live.say(f"Searching policy {policy}", page)
-        page.locator("[data-tp=search]").first.fill(policy)
+        human_type(page.locator("[data-tp=search]").first, policy)
         before = len(ctx.pages)
         click_or_enter(page, "[data-tp=searchgo]", "[data-tp=search]")
         settle(page)
@@ -2166,6 +2251,12 @@ def run_policy(ctx, page, task):
             out = read_page(newest)
             newest.close()
             return out
+    # Logged out on the way (session expired, sent to a sign-in page)? Sign in, open the policy again
+    _leave_insured_site(page)
+    err2, again = sign_in_if_needed(page, host, names[0] if names else site_domain(host), home_host=host)
+    if again and not search:
+        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        settle(page)
     open_billing_tab(page)
     return read_page(page)
 
