@@ -1833,7 +1833,11 @@ AM_STATE_JS = r"""() => {
   const vis = (el) => !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden" && !el.disabled;
   const t = (document.body && document.body.innerText) || "";
   const pw = [...document.querySelectorAll("input[type=password]")].some(vis);
-  return { inside: !pw && /Rolodex|File Locker|E\.O\.D\./.test(t), login: pw };
+  const inside = !pw && /Rolodex|File Locker|E\.O\.D\./.test(t);
+  // Step 1 of the login is just "Username:" + "Next >" (no password box yet)
+  const user = !inside && /user\s*name/i.test(t) &&
+    [...document.querySelectorAll("input[type=text], input[type=email], input:not([type])")].some(vis);
+  return { inside, login: pw || user };
 }"""
 
 # The RUN REPORT button is a picture: find it by its text, alt, title, value or image name
@@ -1877,42 +1881,80 @@ def _am_wait_state(page, secs=25):
     return None
 
 
-def _am_login(page):
-    """Sign in like a person: click the username box, type, click the password box, type,
-    click Login. Uses MATRIX_LOGIN / MATRIX_PASSWORD. Returns an error or None."""
-    user, pw = os.getenv("MATRIX_LOGIN"), os.getenv("MATRIX_PASSWORD")
-    if not user or not pw:
-        return "MATRIX_LOGIN / MATRIX_PASSWORD aren't set on Railway"
+AM_USER_SEL = "input[type=text]:visible, input[type=email]:visible, input:not([type]):visible"
+AM_BTN_RE = re.compile(r"next|log\s*in|sign\s*in|submit|continue", re.I)
+
+
+def _am_find(page, sel):
+    """First visible match for sel in the page or any of its frames: (frame, locator)."""
     for fr in page.frames:
         try:
-            pbox = fr.locator("input[type=password]:visible").first
-            if not pbox.count():
-                continue
-            ubox = fr.locator("input[type=text]:visible, input[type=email]:visible, input:not([type]):visible").first
-            if not ubox.count():
+            loc = fr.locator(sel).first
+            if loc.count():
+                return fr, loc
+        except Exception:
+            continue
+    return None, None
+
+
+def _am_press(fr, box):
+    """Click the form's Next > / Log In button like a person (Enter if there isn't one)."""
+    for btn in fr.get_by_role("button", name=AM_BTN_RE).all() + \
+            fr.locator("input[type=submit], input[type=button], input[type=image]").all():
+        try:
+            if btn.is_visible():
+                human_click(btn)
+                return
+        except Exception:
+            continue
+    box.press("Enter")
+
+
+def _am_login(page):
+    """Sign in like a person with MATRIX_LOGIN / MATRIX_PASSWORD. AgencyMatrix asks in two
+    steps: Username + Next >, then Password + Log In. Returns an error or None."""
+    user = (os.getenv("MATRIX_LOGIN") or "").strip()
+    pw = (os.getenv("MATRIX_PASSWORD") or "").strip()
+    if not user or not pw:
+        return "MATRIX_LOGIN / MATRIX_PASSWORD aren't set on Railway"
+    try:
+        live.say("Signing in to AgencyMatrix", page)
+        fr, pbox = _am_find(page, "input[type=password]:visible")
+        if not pbox:
+            # Step 1: username, then Next >
+            fr, ubox = _am_find(page, AM_USER_SEL)
+            if not ubox:
                 return "couldn't find AgencyMatrix's username box"
-            live.say("Signing in to AgencyMatrix", page)
-            ubox.click()
-            ubox.fill("")
-            ubox.press_sequentially(user, delay=random.randint(60, 120))
+            time.sleep(random.uniform(0.5, 1.2))
+            human_type(ubox, user)
             time.sleep(random.uniform(0.4, 0.9))
-            pbox.click()
-            pbox.fill("")
-            pbox.press_sequentially(pw, delay=random.randint(60, 120))
-            time.sleep(random.uniform(0.3, 0.7))
-            btn = fr.get_by_role("button", name=re.compile(r"log\s*in|sign\s*in|submit", re.I))
-            if not btn.count():
-                btn = fr.locator("input[type=submit]:visible, input[type=image]:visible")
-            if btn.count():
-                btn.first.click()
-            else:
-                pbox.press("Enter")
-            log(f"[login] AgencyMatrix with MATRIX_LOGIN ({user})")
-            return None
-        except Exception as e:
-            log(f"[login] AgencyMatrix typing failed: {str(e)[:150]}")
-            return f"couldn't type into AgencyMatrix's sign-in form ({str(e)[:80]})"
-    return "couldn't find AgencyMatrix's password box"
+            _am_press(fr, ubox)
+            log(f"[login] AgencyMatrix: typed username ({user}), pressed Next")
+            end = time.time() + 20
+            while time.time() < end:
+                fr, pbox = _am_find(page, "input[type=password]:visible")
+                if pbox:
+                    break
+                live.tick(page)
+                page.wait_for_timeout(500)
+            if not pbox:
+                return "AgencyMatrix didn't show the password box after Next (check MATRIX_LOGIN)"
+        else:
+            # One-page form: fill the username too if it's empty
+            ubox = fr.locator(AM_USER_SEL).first
+            if ubox.count() and not (ubox.input_value() or "").strip():
+                time.sleep(random.uniform(0.5, 1.2))
+                human_type(ubox, user)
+        # Step 2: password, then Log In
+        time.sleep(random.uniform(0.5, 1.0))
+        human_type(pbox, pw)
+        time.sleep(random.uniform(0.3, 0.7))
+        _am_press(fr, pbox)
+        log(f"[login] AgencyMatrix with MATRIX_LOGIN ({user})")
+        return None
+    except Exception as e:
+        log(f"[login] AgencyMatrix typing failed: {str(e)[:150]}")
+        return f"couldn't type into AgencyMatrix's sign-in form ({str(e)[:80]})"
 
 
 def _am_open(ctx, page, task, what):
