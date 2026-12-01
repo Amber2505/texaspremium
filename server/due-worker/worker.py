@@ -1486,15 +1486,26 @@ def _policy_in(policy, text):
     return bool(p) and (p in t or (len(base) >= 6 and base in t))
 
 
+def _page_text(page):
+    """Words on the page AND inside its frames (Excellent and others show the policy in a frame)."""
+    out = []
+    for fr in page.frames:
+        try:
+            out.append(fr.evaluate("() => (document.body && document.body.innerText) || ''") or "")
+        except Exception:
+            pass
+    return "\n".join(out)
+
+
 def _on_policy_page(page, policy):
     try:
-        if page.evaluate(POLICY_PAGE_JS, policy):
+        text = _page_text(page)
+        if not _policy_in(policy, text):
+            return False
+        if BILLING_RE.search(text):
             return True
         labels = _marked_labels(page.url)
-        if labels:
-            text = page.evaluate("() => (document.body && document.body.innerText || '')") or ""
-            return _policy_in(policy, text) and any(l.lower() in text.lower() for l in labels)
-        return False
+        return bool(labels) and any(l.lower() in text.lower() for l in labels)
     except Exception:
         return False
 
@@ -1808,6 +1819,7 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 break
             time.sleep(random.uniform(1.0, 2.5))  # look at the page like a person before acting
             obs = cur.evaluate(OBSERVE_JS)
+            obs["text"] = _page_text(cur)[:3500]  # include text inside frames
             shot = _ai_shot(cur)
             act = _ai_wait(cur, ai_next_action, policy, names, obs, history,
                            "\n".join(filter(None, [site_hints(cur.url), *task.get("_hints_given", [])])), shot)
@@ -1815,7 +1827,7 @@ def run_agent(ctx, page, task, recipe_key="agent"):
             by_i = {e["i"]: e for e in obs["elements"]}
             log(f"[agent] {site}: AI -> {json.dumps(act)[:160]}")
             if kind == "done":
-                ptext = cur.evaluate("() => (document.body && document.body.innerText) || ''") or ""
+                ptext = _page_text(cur)
                 if _policy_in(policy, ptext):
                     break
                 others = _other_policies(ptext, policy)
