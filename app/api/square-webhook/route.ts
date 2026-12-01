@@ -5,6 +5,23 @@ import { sendPaymentNotification } from '@/lib/email';
 import { WebhooksHelper } from 'square';
 import { getDatabase } from '@/lib/mongodb';
 import { notifyAdmin } from '@/lib/notifyAdmin';
+import { ObjectId } from 'mongodb';
+
+// Which order a Square payment link creates: ties a payment to exactly one link
+async function squareLinkOrderId(squareLinkId: string): Promise<string | null> {
+  try {
+    const r = await fetch(`https://connect.squareup.com/v2/online-checkout/payment-links/${squareLinkId}`, {
+      headers: {
+        Authorization: `Bearer ${process.env.SQUARE_ACCESS_TOKEN}`,
+        'Square-Version': '2024-01-18',
+      },
+    });
+    const d = await r.json();
+    return d.payment_link?.order_id || null;
+  } catch {
+    return null;
+  }
+}
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -163,22 +180,69 @@ export async function POST(request: Request) {
     // --- 4b. MARK THE PAYMENT LINK PAID ---
     // Square confirmed this payment, so the link it belongs to is paid even if the
     // customer closed the tab before coming back to /pay/{linkId}.
-    // Same phone + same amount, not paid yet, created in the last 3 days.
+    // Several links can share a phone AND an amount (one premium split into equal
+    // payments), so never guess: 1) the link ID saved in the payment note, 2) the
+    // Square order the link created, 3) the only link for this phone + amount.
     try {
       const last10 = (p: string) => (p || '').replace(/\D/g, '').slice(-10);
       const links = db.collection('payment_link_generated');
-      const candidates = await links
-        .find({
-          amount: amountCents,
-          'completedStages.payment': { $ne: true },
-          createdAtTimestamp: { $gte: Date.now() - 3 * 24 * 60 * 60 * 1000 },
-        })
-        .sort({ createdAtTimestamp: -1 })
-        .limit(20)
-        .toArray();
-      const phone = last10(storedPhone);
-      const hit = phone ? candidates.find((l: any) => last10(l.customerPhone) === phone) : null;
-      if (hit) {
+
+      let noteLinkId: string | null = null;
+      try {
+        noteLinkId = payment.note ? JSON.parse(payment.note).linkId || null : null;
+      } catch {}
+
+      let hit: any = null;
+      let how = '';
+      if (noteLinkId) {
+        const q = /^[a-f0-9]{32}$/i.test(noteLinkId)
+          ? { publicLinkId: noteLinkId }
+          : ObjectId.isValid(noteLinkId) && noteLinkId.length === 24
+            ? { _id: new ObjectId(noteLinkId) }
+            : null;
+        if (q) {
+          hit = await links.findOne(q);
+          how = 'link id in payment note';
+        }
+      }
+
+      if (!hit) {
+        const phone = last10(storedPhone);
+        // Paid ones included: if /pay/{linkId} already marked this payment's link,
+        // we must find THAT link and stop, not move on to another unpaid one
+        const candidates = phone
+          ? (await links
+              .find({
+                amount: amountCents,
+                createdAtTimestamp: { $gte: Date.now() - 3 * 24 * 60 * 60 * 1000 },
+              })
+              .sort({ createdAtTimestamp: -1 })
+              .limit(20)
+              .toArray()).filter((l: any) => last10(l.customerPhone) === phone)
+          : [];
+
+        if (candidates.length === 1) {
+          hit = candidates[0];
+          how = 'only link for this phone + amount';
+        } else if (candidates.length > 1 && orderId) {
+          for (const l of candidates) {
+            if (l.squareLinkId && (await squareLinkOrderId(l.squareLinkId)) === orderId) {
+              hit = l;
+              how = 'Square order id';
+              break;
+            }
+          }
+          if (!hit) {
+            console.log(`⚠️ ${candidates.length} links match ${phone} / $${amountDollars} and none matches order ${orderId}: not guessing, /pay/{linkId} will mark the right one`);
+          }
+        } else if (candidates.length > 1) {
+          console.log(`⚠️ ${candidates.length} links match ${phone} / $${amountDollars} and the payment has no order id: not guessing`);
+        }
+      }
+
+      if (hit && hit.completedStages?.payment === true) {
+        console.log(`🔗 Link ${hit._id} already marked paid (${how}), nothing to do`);
+      } else if (hit) {
         const nowIso = new Date().toISOString();
         const res = await links.updateOne(
           { _id: hit._id, 'completedStages.payment': { $ne: true } },
@@ -194,7 +258,7 @@ export async function POST(request: Request) {
           },
         );
         if (res.modifiedCount) {
-          console.log(`🔗 Link ${hit._id} marked paid from webhook (${paymentId})`);
+          console.log(`🔗 Link ${hit._id} marked paid from webhook (${paymentId}, matched by ${how})`);
           const linkId = hit.publicLinkId || String(hit._id);
           await notifyAdmin({
             section: 'payment-links',

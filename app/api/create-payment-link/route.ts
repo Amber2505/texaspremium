@@ -26,7 +26,10 @@ export async function POST(request: NextRequest) {
     const amountInCents = BigInt(Math.round(amount));
 
     // ✅ Create a reference ID to store metadata
+    // linkId tells the webhook exactly which link was paid (several links can share
+    // a phone and an amount, e.g. one premium split into 4 equal payments)
     const referenceData = {
+      linkId: linkId || null,
       customerPhone,
       paymentMethod,
       language,
