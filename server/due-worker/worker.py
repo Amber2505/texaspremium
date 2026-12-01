@@ -184,7 +184,7 @@ class Vault:
         if not best:
             return None
         return {"user": best["login"].get("username") or "", "pass": best["login"]["password"],
-                "item": best.get("name")}
+                "item": best.get("name"), "fields": _bw_fields(best)}
 
 
     def login_by_name(self, names):
@@ -233,6 +233,10 @@ class Vault:
                 best, score = uris[0].split("?")[0].split("#")[0], s
         return best
 
+def _bw_fields(item):
+    """Bitwarden custom fields on a login (Agent Code, Producer #...) as {label: value}."""
+    return {f["name"].strip(): str(f["value"]) for f in (item.get("fields") or [])
+            if f.get("type") in (0, 1) and (f.get("name") or "").strip() and f.get("value")}
 
 GENERIC_WORDS = {"insurance", "company", "casualty", "mutual", "county", "group", "agency", "services",
                  "general", "national", "american", "texas", "lloyds", "exchange", "managing", "corporation",
@@ -440,6 +444,36 @@ MARK_JS = r"""() => {
   mark(remember, "remember");
   return { pass: !!pass, user: !!user, otp: !!otp, asksCode, emailOpt: !!emailOpt,
            authApp: /authenticator/i.test(text) && !/e-?mail/i.test(text.slice(0, 1500)) };
+}"""
+
+# Sign-in boxes besides username/password (Apollo's AGENT CODE): match each one to a
+# Bitwarden custom field by its label. Also reports boxes left with no matching field.
+EXTRA_JS = r"""(labels) => {
+  const vis = (el) => !!el && !el.disabled && el.getClientRects().length > 0 &&
+    getComputedStyle(el).visibility !== "hidden" && el.getBoundingClientRect().width > 0;
+  const norm = (s) => (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  document.querySelectorAll("[data-tpx]").forEach((e) => e.removeAttribute("data-tpx"));
+  const pass = [...document.querySelectorAll("input[type=password]")].find(vis);
+  const scope = (pass && pass.closest("form")) || document;
+  const boxes = [...scope.querySelectorAll("input")].filter(vis).filter((i) =>
+    /^(text|email|tel|number|)$/i.test(i.getAttribute("type") || "") && !i.hasAttribute("data-tp"));
+  const hint = (el) => {
+    const p = el.parentElement, prev = el.previousElementSibling;
+    const own = p && p.querySelectorAll("input").length === 1 ? (p.innerText || "") : "";
+    return [el.name, el.id, el.placeholder, el.getAttribute("aria-label"),
+      el.labels && el.labels[0] && el.labels[0].innerText, prev && prev.innerText, own].join(" ");
+  };
+  const hits = [];
+  labels.forEach((l, k) => {
+    const want = norm(l);
+    if (want.length < 3) return;
+    const el = boxes.find((b) => !b.hasAttribute("data-tpx") && norm(hint(b)).includes(want));
+    if (el) { el.setAttribute("data-tpx", String(k)); hits.push(k); }
+  });
+  const user = /user|login|e-?mail|account/i;
+  const missing = pass ? boxes.filter((b) => !b.hasAttribute("data-tpx") && !b.value && !user.test(hint(b)))
+    .map((b) => (hint(b).replace(/\s+/g, " ").trim() || "a box").slice(0, 40)) : [];
+  return { hits, missing };
 }"""
 
 # Multi-factor sign-in: when a site offers text / call / authenticator / email, always
@@ -845,6 +879,26 @@ def human_type(loc, text):
             time.sleep(random.uniform(0.3, 0.8))
             pause_at += random.randint(4, 9)
 
+def fill_extra_fields(fr, cred):
+    """Fill sign-in boxes beyond username/password from the Bitwarden login's custom
+    fields of the same name. Returns the boxes it couldn't fill (no matching field)."""
+    fields = cred.get("fields") or {}
+    labels = list(fields)
+    try:
+        out = fr.evaluate(EXTRA_JS, labels)
+    except Exception:
+        return []
+    for k in out["hits"]:
+        try:
+            human_type(fr.locator(f'[data-tpx="{k}"]').first, fields[labels[k]])
+            time.sleep(random.uniform(0.4, 0.9))
+        except Exception as e:
+            log(f"[login] couldn't type {labels[k]}: {str(e)[:80]}")
+    if out["hits"]:
+        log(f"[login] filled {', '.join(labels[k] for k in out['hits'])} from Bitwarden ({cred.get('item')})")
+    if out["missing"]:
+        log(f"[login] sign-in also asks for: {', '.join(out['missing'])} (no matching custom field in Bitwarden)")
+    return out["missing"]
 
 def click_or_enter(page, sel, field_sel):
     if page.locator(sel).count():
@@ -1112,6 +1166,10 @@ def sign_in_if_needed(page, host, carrier, home_host=None):
                 log(f"[login] no Bitwarden login matches {login_host} / {home_host or host} / {carrier}")
                 return (f"No Bitwarden login found for {site_domain(login_host)} ({carrier}). Add the login "
                         f"in Bitwarden with that website, or name it after the carrier"), did
+            missing = fill_extra_fields(fr, cred)
+            if missing and pass_tries >= 1:
+                return (f"Sign-in to {site_domain(login_host)} also needs {', '.join(missing)}. In Bitwarden, "
+                        f"add a custom field with that name to '{cred['item']}'"), did
             if st["pass"] and pass_tries >= 2:
                 return f"Sign-in to {site_domain(login_host)} was rejected (check the password in Bitwarden: {cred['item']})", did
             if st["user"] and not st["pass"]:
@@ -1405,6 +1463,9 @@ def _ai_login(page, act, by_i, host, carrier):
         return "login needs the username or password box number"
     if p and p.get("type") != "password":
         return f"[{p['i']}] isn't a password box"
+    missing = fill_extra_fields(page, cred)
+    if missing:
+        log(f"[login] {site_domain(login_host)}: no Bitwarden field for {', '.join(missing)}")
     if u:
         human_type(page.locator(f'[data-tpi="{u["i"]}"]').first, cred["user"])
         time.sleep(random.uniform(0.5, 1.1))
