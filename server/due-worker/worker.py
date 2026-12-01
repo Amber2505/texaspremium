@@ -825,10 +825,25 @@ def human_click(loc):
 
 
 def human_type(loc, text):
-    """Click into the box and type key by key at a person's pace."""
+    """Click into the box and type ONE character at a time at a person's uneven pace
+    (short pauses now and then), the way carriers' robot checks expect."""
     human_click(loc)
-    loc.fill("")
-    loc.press_sequentially(text, delay=random.randint(55, 130))
+    time.sleep(random.uniform(0.2, 0.5))
+    try:
+        if loc.input_value():
+            loc.press("Control+a")
+            time.sleep(random.uniform(0.1, 0.25))
+            loc.press("Backspace")
+    except Exception:
+        loc.fill("")
+    kb = loc.page.keyboard
+    pause_at = random.randint(4, 9)
+    for n, ch in enumerate(text, 1):
+        kb.type(ch)
+        time.sleep(random.uniform(0.07, 0.22))
+        if n == pause_at:
+            time.sleep(random.uniform(0.3, 0.8))
+            pause_at += random.randint(4, 9)
 
 
 def click_or_enter(page, sel, field_sel):
@@ -1200,21 +1215,48 @@ def sign_in_if_needed(page, host, carrier, home_host=None):
 # What worked is saved per site and replayed with no AI; AI only runs again when
 # the saved steps stop working.
 OBSERVE_JS = r"""() => {
-  const vis = (el) => el && el.offsetParent !== null && !el.disabled && el.getBoundingClientRect().width > 0;
+  const vis = (el) => {
+    if (!el || el.disabled || !el.getClientRects().length) return false;
+    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    return r.width > 2 && r.height > 2 && s.visibility !== "hidden" && s.opacity !== "0";
+  };
   document.querySelectorAll("[data-tpi]").forEach((e) => e.removeAttribute("data-tpi"));
-  const els = [...document.querySelectorAll("input, button, select, textarea, a, [role=button], [role=tab], [role=link], [onclick]")]
-    .filter(vis).filter((e) => !(e.tagName === "INPUT" && /^(hidden|password)$/i.test(e.type || ""))).slice(0, 140);
+  const els = [...document.querySelectorAll("input, button, select, textarea, a, [role=button], [role=tab], [role=link], [role=menuitem], [onclick]")]
+    .filter(vis).filter((e) => !(e.tagName === "INPUT" && /^hidden$/i.test(e.type || ""))).slice(0, 160);
   const out = els.map((e, i) => {
     e.setAttribute("data-tpi", String(i));
     const sel = e.tagName === "SELECT";
+    const secret = e.tagName === "INPUT" && /^password$/i.test(e.type || "");
+    const r = e.getBoundingClientRect();
     return { i, tag: e.tagName.toLowerCase(), type: sel ? "" : (e.type || ""), id: e.id || "", name: e.getAttribute("name") || "",
       placeholder: e.placeholder || "", aria: e.getAttribute("aria-label") || (e.labels && e.labels[0] ? e.labels[0].innerText.trim().slice(0, 40) : ""),
-      text: sel ? "" : (e.innerText || e.value || e.title || "").trim().replace(/\s+/g, " ").slice(0, 50),
+      text: sel || secret ? "" : (e.innerText || e.value || e.title || e.alt || "").trim().replace(/\s+/g, " ").slice(0, 50),
       options: sel ? [...e.options].map((o) => o.text.trim()).filter(Boolean).slice(0, 30) : undefined,
-      selected: sel && e.selectedIndex >= 0 ? (e.options[e.selectedIndex].text || "").trim() : undefined };
+      selected: sel && e.selectedIndex >= 0 ? (e.options[e.selectedIndex].text || "").trim() : undefined,
+      seen: r.bottom > 0 && r.top < innerHeight };
   });
   return { url: location.href, title: document.title, elements: out,
-           text: (document.body && document.body.innerText || "").replace(/\s+\n/g, "\n").slice(0, 2500) };
+           text: (document.body && document.body.innerText || "").replace(/\s+\n/g, "\n").slice(0, 3500) };
+}"""
+
+# Red number tags on everything clickable, only while the AI's screenshot is taken
+MARKS_JS = r"""(show) => {
+  document.querySelectorAll(".tp-mark").forEach((m) => m.remove());
+  if (!show) return;
+  for (const e of document.querySelectorAll("[data-tpi]")) {
+    const r = e.getBoundingClientRect();
+    if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) continue;
+    const box = document.createElement("div");
+    box.className = "tp-mark";
+    box.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px;` +
+      "border:1px solid rgba(225,29,72,.7);z-index:2147483646;pointer-events:none";
+    const tag = document.createElement("div");
+    tag.className = "tp-mark";
+    tag.textContent = e.getAttribute("data-tpi");
+    tag.style.cssText = `position:fixed;left:${Math.max(0, r.left - 3)}px;top:${Math.max(0, r.top - 9)}px;` +
+      "z-index:2147483647;background:#e11d48;color:#fff;font:bold 11px/13px Arial;padding:0 3px;border-radius:3px;pointer-events:none";
+    document.body.append(box, tag);
+  }
 }"""
 
 POLICY_PAGE_JS = r"""(policy) => {
@@ -1244,49 +1286,138 @@ FIND_JS = r"""(d) => {
 }"""
 
 
-def ai_next_action(policy, names, obs, history, hints=""):
+def _ai_shot(page):
+    """Screenshot with the number tags on, for the AI to look at."""
+    try:
+        page.evaluate(MARKS_JS, True)
+        return base64.b64encode(page.screenshot(type="jpeg", quality=70)).decode()
+    except Exception:
+        return ""
+    finally:
+        try:
+            page.evaluate(MARKS_JS, False)
+        except Exception:
+            pass
+
+
+def ai_next_action(policy, names, obs, history, hints="", shot=""):
+    """The AI looks at a screenshot of the page (every clickable thing has a red number
+    tag) plus the same list in text, and picks ONE next action."""
     key = os.getenv("OPENAI_API_KEY")
     if not key:
         return {"action": "fail", "reason": "OPENAI_API_KEY not set"}
     els = "\n".join(
         f'[{e["i"]}] {e["tag"]}{("/" + e["type"]) if e["type"] else ""} '
-        f'{e["text"] or e["placeholder"] or e["aria"] or e["name"] or e["id"]!r}'
+        + ("(password box)" if e["type"] == "password" else
+           repr(e["text"] or e["placeholder"] or e["aria"] or e["name"] or e["id"]))
         + (f' dropdown, now {e.get("selected")!r}, options: {e["options"]}' if e.get("options") is not None else "")
+        + ("" if e.get("seen", True) else "  (below/above the screen: scroll to see it)")
         for e in obs["elements"])
     prompt = (
-        "You operate an insurance AGENT portal in a web browser. Goal: open policy number "
-        f"{policy} (carrier: {', '.join(names)}) and get to the page that shows that policy's billing: "
-        "amount due and next payment due date. Sign-in is already handled for you.\n"
-        "Pick ONE next action. Answer JSON only, one of:\n"
+        "You operate an insurance AGENT portal in a web browser, like a careful person at a desk. "
+        f"Goal: open policy number {policy} (carrier: {', '.join(names)}) and reach the page that shows "
+        "THAT policy's billing: amount due and next payment due date.\n"
+        "You get a SCREENSHOT of the screen. Every clickable or typeable thing has a small red number tag; "
+        "the same numbers are listed in text below. Look at the screenshot to decide.\n"
+        "Rules, in this order:\n"
+        "1. SIGNED IN FIRST. If the screen shows a sign-in form (username / email / password boxes), answer "
+        "login with those box numbers. Never look for or search a policy before you are signed in. Signs you "
+        "are signed in: a log out / sign out link, 'Logged in as', the agent's name or number, a dashboard.\n"
+        f"2. SEARCH BY THE NUMBER. Type the full policy number {policy} into the policy search box "
+        "('Policy #', 'Policy Number', 'Quick Search', 'Find', 'Search'), then run the search. Never open a "
+        "policy from a recent / list / dashboard just because it's there or first.\n"
+        f"3. Open only a result whose policy number is {policy} (an ending like -00 or -01 is fine). "
+        "If the results show only other numbers, search again or fail.\n"
+        f"4. DONE only when the page shows policy {policy} AND its billing, e.g. 'The next payment is due by "
+        "<date> for the amount of <amount>', 'Amount Due', 'Outstanding Invoice Due on', 'Next Installment', "
+        "'Current Balance'. The billing summary is often in a side box or corner. If the page shows a "
+        "DIFFERENT policy number, it's the wrong policy: go back and search.\n"
+        "5. If the information may be further down, scroll. If the page is still loading, wait. Don't repeat "
+        "an action that changed nothing.\n"
+        "6. The agency is licensed only in Texas: whenever a page asks for a state, choose Texas (TX).\n"
+        "Answer JSON only, one of:\n"
+        '{"action":"login","user":N|null,"pass":N|null,"submit":N|null}  (sign-in form: give the box numbers; '
+        "the computer types the saved username and password itself)\n"
         '{"action":"click","i":N}\n'
-        '{"action":"type","i":N,"text":"...","enter":true|false}\n'
+        '{"action":"type","i":N,"text":"...","enter":true|false}   (never a password)\n'
         '{"action":"select","i":N,"option":"exact option text"}   (for a dropdown)\n'
+        '{"action":"scroll","dir":"down"|"up"}\n'
+        '{"action":"wait"}   (page still loading)\n'
         '{"action":"goto","url":"https://..."}\n'
         '{"action":"back"}\n'
-        '{"action":"done"}   (this page shows the policy\'s amount due / due date)\n'
-        '{"action":"fail","reason":"..."}  (policy not found, or the site can\'t do it)\n'
-        "Tips: use the policy search box (often 'Policy #', 'Find', 'Quick Search', 'Search'); "
-        "open the matching policy from the results; billing is often under a 'Billing', 'Payments' "
-        "or 'Account' tab. Billing wording differs by carrier: 'Outstanding Invoice Due on: <date> <amount>', "
-        "'No Outstanding Invoice', 'Next Installment', 'Amount Due', 'Balance' all mean you're on the right "
-        "page: answer done. If the agency's tips below say where the information is, do exactly that. "
-        "Never type passwords. Don't repeat an action that didn't change anything. "
-        "The agency is licensed only in Texas: whenever a page asks for a state, choose Texas (TX).\n\n"
+        '{"action":"done"}\n'
+        '{"action":"fail","reason":"..."}  (policy not found, or the site can\'t do it)\n\n'
         + (f"Tips from the agency for this site (follow them):\n{hints}\n\n" if hints else "")
-        + f"Your previous actions:\n{chr(10).join(history[-8:]) or '(none)'}\n\n"
+        + f"Your previous actions:\n{chr(10).join(history[-10:]) or '(none)'}\n\n"
         f"URL: {obs['url']}\nTitle: {obs['title']}\n\nPage text (start):\n{obs['text']}\n\n"
-        f"Clickable / typeable elements:\n{els}"
+        f"Numbered elements:\n{els}"
     )
+    content = [{"type": "text", "text": prompt}]
+    if shot:
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{shot}", "detail": "high"}})
     try:
         r = requests.post("https://api.openai.com/v1/chat/completions",
-                          headers={"Authorization": f"Bearer {key}"}, timeout=60,
-                          json={"model": os.getenv("DUE_AGENT_MODEL", AI_MODEL), "temperature": 0,
+                          headers={"Authorization": f"Bearer {key}"}, timeout=90,
+                          json={"model": os.getenv("DUE_AGENT_MODEL", "gpt-4.1-mini"), "temperature": 0,
                                 "response_format": {"type": "json_object"},
-                                "messages": [{"role": "user", "content": prompt}]})
+                                "messages": [{"role": "user", "content": content}]})
         r.raise_for_status()
         return json.loads(r.json()["choices"][0]["message"]["content"])
     except Exception as e:
         return {"action": "fail", "reason": f"AI error: {e}"[:200]}
+
+
+def _other_policies(text, policy):
+    """Policy numbers on the page that look like ours but aren't (EAL1942573 vs EAL1926075)."""
+    p = _norm_js(policy)
+    pre = re.match(r"[A-Z]*", p).group(0)
+    if pre:
+        pat = rf"\b{re.escape(pre[:2])}[A-Z]*-?\d{{{max(5, len(p) - len(pre) - 3)},}}[-0-9A-Z]*\b"
+    else:
+        pat = rf"\b\d{{{max(6, len(p) - 2)},{len(p) + 2}}}\b"
+    out = []
+    for m in re.findall(pat, (text or "").upper()):
+        if not _policy_in(policy, m) and m not in out:
+            out.append(m)
+    return out
+
+
+def _human_scroll(page, direction=1):
+    _human_move(page, random.uniform(300, 900), random.uniform(250, 550))
+    for _ in range(random.randint(3, 6)):
+        page.mouse.wheel(0, direction * random.randint(90, 180))
+        time.sleep(random.uniform(0.06, 0.2))
+    settle(page, 1500)
+
+
+def _ai_login(page, act, by_i, host, carrier):
+    """The AI pointed at the sign-in boxes: type the Bitwarden login into them like a person.
+    The password never goes to the AI. Returns a problem or None."""
+    login_host = (urlparse(page.url).hostname or host or "").lower()
+    try:
+        cred = _find_cred(login_host, host, carrier)
+    except Exception as e:
+        return str(e)[:120]
+    if not cred:
+        return f"no Bitwarden login for {site_domain(login_host)}"
+    u, p, s = (by_i.get(act.get(k)) for k in ("user", "pass", "submit"))
+    if not u and not p:
+        return "login needs the username or password box number"
+    if p and p.get("type") != "password":
+        return f"[{p['i']}] isn't a password box"
+    if u:
+        human_type(page.locator(f'[data-tpi="{u["i"]}"]').first, cred["user"])
+        time.sleep(random.uniform(0.5, 1.1))
+    if p:
+        human_type(page.locator(f'[data-tpi="{p["i"]}"]').first, cred["pass"])
+        time.sleep(random.uniform(0.4, 0.9))
+    if s:
+        human_click(page.locator(f'[data-tpi="{s["i"]}"]').first)
+    else:
+        page.locator(f'[data-tpi="{(p or u)["i"]}"]').first.press("Enter")
+    log(f"[login] {site_domain(login_host)}: signed in where the AI pointed ({cred['item']})")
+    settle(page, 5000)
+    return None
 
 
 def _ai_wait(page, fn, *args):
@@ -1324,7 +1455,7 @@ def _do_step(ctx, page, step, policy):
         if step["do"] == "select":
             loc.select_option(label=step["option"])
         elif step["do"] == "type":
-            loc.fill(step["text"].replace("{policy}", policy))
+            human_type(loc, step["text"].replace("{policy}", policy))
             if step.get("enter"):
                 loc.press("Enter")
         else:
@@ -1660,7 +1791,7 @@ def run_agent(ctx, page, task, recipe_key="agent"):
     cur, history, steps = page, [], []
     for _round in range(int(os.getenv("DUE_AGENT_ROUNDS", "4"))):  # AI, a person helps, AI again...
         stuck, took = None, False
-        for _ in range(int(os.getenv("DUE_AGENT_MAX_STEPS", "15"))):
+        for _ in range(int(os.getenv("DUE_AGENT_MAX_STEPS", "25"))):
           try:
             live.defer = False
             live.say(f"AI is looking for policy {policy}" + (f" · last: {history[-1]}" if history else ""), cur)
@@ -1675,13 +1806,37 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 continue
             if _on_policy_page(cur, policy):
                 break
+            time.sleep(random.uniform(1.0, 2.5))  # look at the page like a person before acting
             obs = cur.evaluate(OBSERVE_JS)
+            shot = _ai_shot(cur)
             act = _ai_wait(cur, ai_next_action, policy, names, obs, history,
-                           "\n".join(filter(None, [site_hints(cur.url), *task.get("_hints_given", [])])))
+                           "\n".join(filter(None, [site_hints(cur.url), *task.get("_hints_given", [])])), shot)
             kind = act.get("action")
             by_i = {e["i"]: e for e in obs["elements"]}
+            log(f"[agent] {site}: AI -> {json.dumps(act)[:160]}")
             if kind == "done":
-                break
+                ptext = cur.evaluate("() => (document.body && document.body.innerText) || ''") or ""
+                if _policy_in(policy, ptext):
+                    break
+                others = _other_policies(ptext, policy)
+                history.append(f"(done refused: this page doesn't show policy {policy}"
+                               + (f", it shows {', '.join(others[:3])}" if others else "")
+                               + f". Search for {policy} itself)")
+                continue
+            if kind == "wait":
+                history.append("wait")
+                settle(cur, 4000)
+                continue
+            if kind == "scroll":
+                history.append(f"scroll {act.get('dir') or 'down'}")
+                _human_scroll(cur, -1 if act.get("dir") == "up" else 1)
+                continue
+            if kind == "login":
+                history.append("login")
+                problem = _ai_login(cur, act, by_i, host, carrier)
+                if problem:
+                    history.append(f"  -> {problem}")
+                continue
             if kind == "fail" or kind not in ("click", "type", "select", "goto", "back"):
                 stuck = f"AI couldn't find the policy: {act.get('reason') or kind}"
                 break
@@ -1689,6 +1844,13 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 el = by_i.get(act.get("i"))
                 if not el:
                     history.append(f"(invalid element {act.get('i')})")
+                    continue
+                if kind == "type" and el.get("type") == "password":
+                    history.append(f"(refused: [{el['i']}] is a password box, use login)")
+                    continue
+                others = _other_policies(el["text"] or "", policy) if kind == "click" else []
+                if others and not _policy_in(policy, el["text"] or ""):
+                    history.append(f"(refused: [{el['i']}] is policy {others[0]}, not {policy}. Search for {policy})")
                     continue
                 text = str(act.get("text") or "")
                 step = {"do": kind, "target": _desc(el)}
