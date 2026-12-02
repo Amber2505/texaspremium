@@ -7,6 +7,9 @@ import { AlertTriangle, ChevronDown, ChevronUp } from "lucide-react";
 
 const OVERDUE_MIN = 45;
 const PAGE = "/admin/create-payment-link";
+// Chat pages: the bottom-right is the message box and Send, so the alert sits at the
+// bottom of the sidebar as a small pill instead
+const CHAT_PAGES = ["/admin/message-stored", "/admin/live-chat"];
 
 interface Waiting {
   _id: string;
@@ -42,7 +45,8 @@ function waited(mins: number) {
 
 export default function PaymentAlert({ activePath }: { activePath: string }) {
   const [links, setLinks] = useState<Waiting[]>([]);
-  const [open, setOpen] = useState(true);
+  const onChat = CHAT_PAGES.includes(activePath);
+  const [open, setOpen] = useState(!onChat);
   const [, tick] = useState(0);
   const overdueSeen = useRef<Set<string>>(new Set());
 
@@ -65,7 +69,8 @@ export default function PaymentAlert({ activePath }: { activePath: string }) {
         );
         newlyOverdue.forEach((l) => overdueSeen.current.add(l._id));
         if (newlyOverdue.length) {
-          setOpen(true);
+          // Don't pop the list open over a chat someone is typing in
+          if (!CHAT_PAGES.includes(activePath)) setOpen(true);
           new Audio("/message_sound.mp3").play().catch(() => {});
         }
       } catch {}
@@ -84,7 +89,13 @@ export default function PaymentAlert({ activePath }: { activePath: string }) {
   const overdue = links.filter((l) => minsWaiting(l) >= OVERDUE_MIN).length;
 
   return (
-    <div className="fixed bottom-14 right-4 z-50 w-80">
+    <div
+      className={
+        onChat
+          ? `fixed bottom-16 left-2 z-50 ${open ? "w-80" : "w-44"}`
+          : "fixed bottom-14 right-4 z-50 w-80"
+      }
+    >
       <div
         className={`bg-white rounded-xl shadow-lg border-2 ${overdue ? "border-red-500" : "border-amber-400"}`}
       >
@@ -103,7 +114,9 @@ export default function PaymentAlert({ activePath }: { activePath: string }) {
           <span
             className={`text-sm font-bold ${overdue ? "text-red-700" : "text-amber-800"}`}
           >
-            {links.length} paid — process with carrier
+            {onChat && !open
+              ? `💳 ${links.length} paid`
+              : `${links.length} paid — process with carrier`}
           </span>
           <span className="ml-auto text-gray-400">
             {open ? (
