@@ -7,6 +7,7 @@ import React, { useState, useCallback, useEffect } from "react";
 import AdminShell from "../_components/AdminShell";
 import CodeGate from "../_components/CodeGate";
 import AgencyFeeChart from "./_components/AgencyFeeChart";
+import CarrierSweeps from "../_components/CarrierSweeps";
 import CashPayrollCard, {
   type CashPayrollEntry,
 } from "./_components/CashPayrollCard";
@@ -3198,14 +3199,43 @@ export default function AccountingPage() {
     }
   };
 
-  const fetchSquareData = async () => {
+  // Square data is saved per month in this browser: shown instantly, then refreshed.
+  // A month that ended 10+ days ago doesn't change, so it isn't fetched again
+  // unless you press Square Reconcile.
+  const squareCacheKey = (m: string) => `acct_square_v1_${m}`;
+
+  const applySquare = (d: {
+    byDate: Record<string, SquareDayData>;
+    payouts: PayoutWithEntries[];
+    sentPayouts: typeof squarePendingPayouts;
+    totalSent: number;
+  }) => {
+    setSquareByDate(d.byDate);
+    setSquarePayouts(d.payouts);
+    setSquarePendingPayouts(d.sentPayouts);
+    setSquareTotalInTransit(d.totalSent);
+  };
+
+  const fetchSquareData = async (force = false) => {
     if (!days.length) return;
+    const key = squareCacheKey(monthKey);
+    let cached: any = null;
+    try {
+      cached = JSON.parse(localStorage.getItem(key) || "null");
+    } catch {}
+    if (cached?.data) applySquare(cached.data); // show the saved copy right away
+
+    const monthEnd = new Date(viewYear, viewMonth + 1, 1).getTime();
+    const settled = Date.now() - monthEnd > 10 * 86400000;
+    if (cached?.data && settled && !force) return; // closed month: nothing new at Square
+
     setSquareLoading(true);
     setSquareError("");
     try {
       const begin = `${monthKey}-01`;
-      const lastDay = new Date(viewYear, viewMonth + 1, 1); // first day of next month = end
-      const end = lastDay.toISOString().split("T")[0];
+      const end = new Date(viewYear, viewMonth + 1, 1)
+        .toISOString()
+        .split("T")[0];
       const [paymentsRes, payoutsRes] = await Promise.all([
         fetch(`/api/accounting/square-payments?begin=${begin}&end=${end}`),
         fetch(
@@ -3213,38 +3243,39 @@ export default function AccountingPage() {
         ),
       ]);
       if (!paymentsRes.ok || !payoutsRes.ok) {
-        setSquareError("Square API error — check your access token");
+        setSquareError(
+          cached
+            ? "Couldn't refresh Square, showing the last saved data"
+            : "Square API error — check your access token",
+        );
         return;
       }
       const paymentsData = await paymentsRes.json();
       const payoutsData = await payoutsRes.json();
-      const byDate = paymentsData.byDate || {};
-      // Only keep CST dates that belong to the current month
-      // Late-night payments from the prior month's last day get filtered out
-      const filteredByDate: Record<string, SquareDayData> = Object.fromEntries(
-        Object.entries(byDate as Record<string, SquareDayData>).filter(
-          ([dateKey]) => dateKey.startsWith(monthKey),
-        ),
+      // Only CST dates in this month (late-night payments from the day before get filtered out)
+      const byDate: Record<string, SquareDayData> = Object.fromEntries(
+        Object.entries(
+          (paymentsData.byDate || {}) as Record<string, SquareDayData>,
+        ).filter(([dateKey]) => dateKey.startsWith(monthKey)),
       );
-      setSquareByDate(filteredByDate);
-      setSquarePayouts(payoutsData.payouts || []);
-      setSquarePendingPayouts(payoutsData.sentPayouts || []);
-      setSquareTotalInTransit(payoutsData.totalSent || 0);
-      setGlobalRecon(
-        buildGlobalReconciliation(days, filteredByDate, manualMatches, ignored),
-      );
-      // Load Plaid bank transactions for verification
+      const data = {
+        byDate,
+        payouts: payoutsData.payouts || [],
+        sentPayouts: payoutsData.sentPayouts || [],
+        totalSent: payoutsData.totalSent || 0,
+      };
+      applySquare(data); // the reconciliation recalculates on its own when this changes
       try {
-        const plaidRes = await fetch("/api/plaid/transactions");
-        if (plaidRes.ok) {
-          const plaidData = await plaidRes.json();
-          setPlaidTransactions(plaidData.transactions || []);
-        }
+        localStorage.setItem(key, JSON.stringify({ at: Date.now(), data }));
       } catch {
-        /* silent */
+        /* browser storage full: works, just not saved */
       }
     } catch {
-      setSquareError("Failed to fetch Square data");
+      setSquareError(
+        cached
+          ? "Couldn't refresh Square, showing the last saved data"
+          : "Failed to fetch Square data",
+      );
     } finally {
       setSquareLoading(false);
     }
@@ -3397,7 +3428,7 @@ export default function AccountingPage() {
                   </button>
                   {days.length > 0 && (
                     <button
-                      onClick={fetchSquareData}
+                      onClick={() => fetchSquareData(true)}
                       disabled={squareLoading}
                       className={`px-3 py-2 rounded-lg transition flex items-center gap-1.5 text-sm font-medium ${squareLoading ? "bg-purple-300 text-white cursor-not-allowed" : "bg-purple-600 text-white hover:bg-purple-700"}`}
                     >
@@ -3928,6 +3959,15 @@ export default function AccountingPage() {
                       setViewYear(y);
                       setViewMonth(m);
                     }}
+                  />
+                )}
+
+                {/* Carrier ACH sweeps vs receipts */}
+                {plaidTransactions.length > 0 && (
+                  <CarrierSweeps
+                    days={days}
+                    plaidTransactions={plaidTransactions}
+                    monthKey={monthKey}
                   />
                 )}
 

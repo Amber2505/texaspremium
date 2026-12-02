@@ -2,7 +2,17 @@
 // "− Cash payroll" in the revenue row: cash paid to employees, entered by hand.
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+
+// Size you dragged the box to, remembered in this browser
+const SIZE_KEY = "cash_payroll_box_size";
+function savedSize(): { w: number; h: number } | null {
+  try {
+    return JSON.parse(localStorage.getItem(SIZE_KEY) || "null");
+  } catch {
+    return null;
+  }
+}
 import { Plus, Trash2, X } from "lucide-react";
 
 export type CashPayrollEntry = {
@@ -43,6 +53,34 @@ export default function CashPayrollCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const total = entries.reduce((s, e) => s + e.amount, 0);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  // Click anywhere outside the card (or press Esc) to close it
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node))
+        setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+  const saveSize = () => {
+    const el = boxRef.current;
+    if (!el) return;
+    try {
+      localStorage.setItem(
+        SIZE_KEY,
+        JSON.stringify({ w: el.offsetWidth, h: el.offsetHeight }),
+      );
+    } catch {}
+  };
 
   const add = async () => {
     const n = Number(amount);
@@ -63,7 +101,7 @@ export default function CashPayrollCard({
   };
 
   return (
-    <div className="relative flex items-center">
+    <div ref={wrapRef} className="relative flex items-center">
       <span className="text-xl text-gray-300 font-light mr-2">−</span>
       <div>
         <p className="text-xs text-gray-500 mb-0.5 flex items-center gap-1">
@@ -86,9 +124,21 @@ export default function CashPayrollCard({
       </div>
 
       {open && (
-        <div className="absolute top-full left-0 mt-1 z-20 w-80 bg-white border border-gray-200 rounded-lg shadow-lg p-3">
-          <p className="text-xs font-semibold text-gray-700 mb-2">
+        <div
+          ref={boxRef}
+          onMouseUp={saveSize}
+          style={
+            savedSize()
+              ? { width: savedSize()!.w, height: savedSize()!.h }
+              : { width: 384 }
+          }
+          className="absolute top-full left-0 mt-1 z-20 bg-white border border-gray-200 rounded-lg shadow-lg p-3 flex flex-col resize overflow-hidden min-w-[20rem] min-h-[16rem] max-w-[90vw] max-h-[80vh]"
+        >
+          <p className="text-xs font-semibold text-gray-700 mb-2 flex justify-between">
             Cash paid to employees
+            <span className="font-normal text-[10px] text-gray-400">
+              drag corner ↘ to resize
+            </span>
           </p>
           <div className="flex gap-1.5 mb-1.5">
             <input
@@ -127,7 +177,7 @@ export default function CashPayrollCard({
           </div>
           {error && <p className="text-[11px] text-red-600 mt-1">{error}</p>}
 
-          <div className="mt-2 max-h-48 overflow-y-auto divide-y divide-gray-100 border-t border-gray-100">
+          <div className="mt-2 flex-1 min-h-0 overflow-y-auto divide-y divide-gray-100 border-t border-gray-100">
             {entries.length === 0 && (
               <p className="text-[11px] text-gray-400 py-2">
                 Nothing entered this month.
@@ -144,7 +194,10 @@ export default function CashPayrollCard({
                     day: "numeric",
                   })}
                 </span>
-                <span className="flex-1 truncate text-gray-800">
+                <span
+                  className="flex-1 truncate text-gray-800"
+                  title={e.name || ""}
+                >
                   {e.name || "—"}
                 </span>
                 <span className="font-semibold text-red-600">

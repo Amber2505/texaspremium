@@ -86,38 +86,25 @@ export default function AgencyFeeChart({
     const fetchAll = async () => {
       setLoading(true);
       const months = getLast12Months();
-      const results = await Promise.all(
-        months.map(async (month) => {
-          try {
-            const res = await fetch(`/api/accounting/receipts?month=${month}`);
-            if (!res.ok) return null;
-            const receipts = await res.json();
-            const agencyFees = receipts.reduce(
-              (s: number, r: any) => s + (r.totalFees || 0),
-              0,
-            );
-            const premium = receipts.reduce(
-              (s: number, r: any) => s + (r.totalPremium || 0),
-              0,
-            );
-            const total = receipts.reduce(
-              (s: number, r: any) => s + (r.totalAmount || 0),
-              0,
-            );
-            if (total === 0) return null;
-            return {
-              month,
-              label: getMonthLabel(month),
-              agencyFees,
-              premium,
-              total,
-            };
-          } catch {
-            return null;
-          }
-        }),
+      let totals: {
+        month: string;
+        agencyFees: number;
+        premium: number;
+        total: number;
+      }[] = [];
+      try {
+        const res = await fetch(
+          `/api/accounting/receipts?summaryFrom=${months[0]}`,
+        );
+        if (res.ok) totals = await res.json();
+      } catch {}
+      const byMonth = new Map(totals.map((t) => [t.month, t]));
+      setData(
+        months
+          .map((month) => byMonth.get(month))
+          .filter((t): t is NonNullable<typeof t> => !!t && t.total !== 0)
+          .map((t) => ({ ...t, label: getMonthLabel(t.month) })),
       );
-      setData(results.filter(Boolean) as MonthData[]);
       setLoading(false);
     };
     fetchAll();
