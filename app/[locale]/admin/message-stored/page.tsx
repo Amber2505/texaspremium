@@ -3158,7 +3158,7 @@ export default function MessageStoredPage() {
     );
 
   return (
-    <AdminShell activePath="/admin/messages-stored">
+    <AdminShell activePath="/admin/message-stored">
       <div className="h-screen flex flex-col bg-gray-100">
         {/* Header */}
         <div
