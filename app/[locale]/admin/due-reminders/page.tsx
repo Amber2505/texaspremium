@@ -260,7 +260,7 @@ export default function DueRemindersPage() {
       const res = await fetch("/api/due-reminders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "recheck", id: c?._id }),
+        body: JSON.stringify({ action: "recheck", id: c?._id, date }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok)
@@ -478,11 +478,12 @@ export default function DueRemindersPage() {
               ))}
             </div>
 
-            {isToday && (counts.review || 0) + (counts.pending || 0) > 0 && (
+            {(counts.review || 0) + (counts.pending || 0) > 0 && (
               <div className="flex items-center justify-between gap-3 bg-white border border-gray-100 rounded-xl px-4 py-2.5 mb-4 text-sm text-gray-600">
                 <span>
-                  {(counts.review || 0) + (counts.pending || 0)} open today.
-                  Send them back to the cloud browser to check again.
+                  {(counts.review || 0) + (counts.pending || 0)} open{" "}
+                  {isToday ? "today" : `on ${md(date)}`}. Send them back to the
+                  cloud browser to check again.
                 </span>
                 <button
                   onClick={() => recheck()}
@@ -611,15 +612,13 @@ export default function DueRemindersPage() {
                                 Send text
                               </button>
                             )}
-                            {isToday && (
-                              <button
-                                onClick={() => recheck(c)}
-                                disabled={busyId === c._id}
-                                className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
-                              >
-                                Re-check
-                              </button>
-                            )}
+                            <button
+                              onClick={() => recheck(c)}
+                              disabled={busyId === c._id}
+                              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
+                            >
+                              Re-check
+                            </button>
                             <button
                               onClick={() => resolve(c, "skip")}
                               disabled={busyId === c._id}

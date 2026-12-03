@@ -486,6 +486,13 @@ export default function CloudHelp() {
           <Bot className="w-4 h-4" /> Give back to AI
         </button>
         <button
+          onClick={() => finish("skip")}
+          title="Move on to the next policy"
+          className="px-3 py-2 text-sm font-semibold rounded-lg bg-white border border-gray-300 text-gray-700 hover:bg-gray-50 flex items-center gap-1.5"
+        >
+          <SkipForward className="w-4 h-4" /> Skip
+        </button>
+        <button
           onClick={() => finish("done")}
           title="This page shows the policy's amount due"
           className="px-3 py-2 text-sm font-semibold rounded-lg bg-green-600 text-white hover:bg-green-700 flex items-center gap-1.5"

@@ -61,11 +61,11 @@ def site_domain(host):
     return ".".join(parts[-2:]) if len(parts) >= 2 else (host or "").lower()
 
 
-def api(path, body, tries=4):
+def api(path, body, tries=4, timeout=90):
     """POST to astral. While astral restarts (deploy: 503 / connection refused) wait and retry."""
     for i in range(tries):
         try:
-            r = requests.post(f"{ASTRAL}{path}", json=body, headers=HEADERS, timeout=90)
+            r = requests.post(f"{ASTRAL}{path}", json=body, headers=HEADERS, timeout=timeout)
             if r.status_code >= 500 and i < tries - 1:
                 time.sleep(5 * (i + 1))
                 continue
@@ -317,6 +317,14 @@ def _code_in_inbox(user, pw, since_ts, words):
             m.logout()
         except Exception:
             pass
+
+
+def _wait_live(page, secs):
+    """A person's pause, but Take control / Stop still answer right away."""
+    end = time.time() + secs
+    while time.time() < end:
+        live.tick(page)
+        time.sleep(min(0.25, max(0.0, end - time.time())))
 
 
 def _wait_ticking(secs):
@@ -738,7 +746,7 @@ class Live:
                 body["screenshot"] = _shot(page)
                 self.last_shot = time.time()
         try:
-            r = api("/reminders/live", body, tries=1)  # never hold up a check for the live view
+            r = api("/reminders/live", body, tries=1, timeout=8)  # never hold up a check for the live view
         except Exception:
             return  # astral not updated yet / network blip: never break a check over this
         was = self.watching
@@ -957,7 +965,12 @@ def read_page(page):
             t = re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n", t)).strip()
             if len(t) > 30:
                 parts.append(t if i == 0 else f"--- section ---\n{t}")
-        return {"text": "\n".join(parts)[:30000], "finalUrl": page.url, "title": page.title()}
+        text = "\n".join(parts)
+        mark = _find_mark(page)
+        if mark:
+            text = (f"THE AGENCY MARKED THIS SPOT AS WHERE THE DUE DATE / AMOUNT IS: {mark['text']}\n"
+                    f"--- full page ---\n{text}")
+        return {"text": text[:30000], "finalUrl": page.url, "title": page.title()}
     except Exception as e:
         return {"text": "", "finalUrl": page.url, "title": "", "error": str(e)[:200]}
 
@@ -1001,11 +1014,27 @@ def open_billing_tab(page):
 
 
 # ---------------- Tips you give the AI (per site, remembered) ----------------
-def site_hints(url):
+def _user_hints(url):
     site = site_domain(urlparse(url or "").hostname or "")
-    hs = (recipes().get("_hints") or {}).get(site) or []
-    lines = [f"- {SITE_TIPS[site]}"] if site in SITE_TIPS else []
-    lines += [f"- {h['note']}" + (f" (shown near: {h['near']})" if h.get("near") else "") for h in hs]
+    return (recipes().get("_hints") or {}).get(site) or []
+
+
+def site_hints(url, *more_urls):
+    lines, seen = [], set()
+    for u in (url, *more_urls):
+        site = site_domain(urlparse(u or "").hostname or "")
+        if not site or site in seen:
+            continue
+        seen.add(site)
+        if site in SITE_TIPS:
+            lines.append(f"- {SITE_TIPS[site]}")
+        for h in _user_hints(u):
+            if h.get("near"):
+                lab = _label_of(h["near"])
+                lines.append(f"- {h['note']}" + (f" (the agency circled it on the screen: it's next to the words "
+                                                  f"'{lab}')" if lab else f" (circled on the screen near: {h['near'][:150]})"))
+            else:
+                lines.append(f"- {h['note']}")
     return "\n".join(lines)
 
 
@@ -1412,7 +1441,9 @@ def ai_next_action(policy, names, obs, history, hints="", shot=""):
         + ("" if e.get("seen", True) else "  (below/above the screen: scroll to see it)")
         for e in obs["elements"])
     prompt = (
-        "You operate an insurance AGENT portal in a web browser, like a careful person at a desk. "
+        (f"INSTRUCTIONS FROM THE AGENCY FOR THIS SITE. Follow them exactly. They come from people who use "
+         f"this site every day and they override the general rules below:\n{hints}\n\n" if hints else "")
+        + "You operate an insurance AGENT portal in a web browser, like a careful person at a desk. "
         f"Goal: open policy number {policy} (carrier: {', '.join(names)}) and reach the page that shows "
         "THAT policy's billing: amount due and next payment due date.\n"
         "You get a SCREENSHOT of the screen. Every clickable or typeable thing has a small red number tag; "
@@ -1445,7 +1476,6 @@ def ai_next_action(policy, names, obs, history, hints="", shot=""):
         '{"action":"back"}\n'
         '{"action":"done"}\n'
         '{"action":"fail","reason":"..."}  (policy not found, or the site can\'t do it)\n\n'
-        + (f"Tips from the agency for this site (follow them):\n{hints}\n\n" if hints else "")
         + f"Your previous actions:\n{chr(10).join(history[-10:]) or '(none)'}\n\n"
         f"URL: {obs['url']}\nTitle: {obs['title']}\n\nPage text (start):\n{obs['text']}\n\n"
         f"Numbered elements:\n{els}"
@@ -1576,15 +1606,59 @@ def _do_step(ctx, page, step, policy):
     return page
 
 
+def _label_of(near):
+    """The words in a circled spot that stay the same for every policy ('Next Payment Due'),
+    not the date or amount that change."""
+    for part in (near or "").split(" | "):
+        part = part.strip().rstrip(":").strip()
+        if len(re.findall(r"[A-Za-z]{3,}", part)) >= 1 and not re.search(r"\d{3,}", part) and 3 <= len(part) <= 60:
+            return part
+    return ""
+
+
 def _marked_labels(url):
-    """Labels from spots you marked on this site ('Outstanding Invoice Due on:')."""
-    site = site_domain(urlparse(url or "").hostname or "")
+    """Labels from spots you marked on this site ('Outstanding Invoice Due on')."""
     out = []
-    for h in (recipes().get("_hints") or {}).get(site) or []:
-        first = (h.get("near") or "").split(" | ")[0].strip()
-        if len(re.findall(r"[A-Za-z]{3,}", first)) >= 2:  # a real label, not just a date or amount
-            out.append(first[:60])
+    for h in _user_hints(url):
+        lab = _label_of(h.get("near") or "")
+        if lab and lab not in out:
+            out.append(lab)
     return out
+
+
+FIND_LABEL_JS = r"""(labels) => {
+  const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let n;
+  while ((n = walk.nextNode())) {
+    const t = norm(n.textContent);
+    if (!t) continue;
+    const hit = labels.find((l) => t.includes(norm(l)));
+    if (!hit) continue;
+    let box = n.parentElement;
+    for (let k = 0; k < 4 && box && (box.innerText || "").length < 80; k++) box = box.parentElement;
+    const el = n.parentElement;
+    if (!el || el.getBoundingClientRect().width === 0) continue;
+    el.scrollIntoView({ block: "center" });
+    return { label: hit, text: ((box && box.innerText) || t).replace(/\s+/g, " ").trim().slice(0, 300) };
+  }
+  return null;
+}"""
+
+
+def _find_mark(page):
+    """Scroll to the spot you circled before on this site. Returns what's written there, or None."""
+    labels = _marked_labels(page.url)
+    if not labels:
+        return None
+    for fr in page.frames:
+        try:
+            hit = fr.evaluate(FIND_LABEL_JS, labels)
+        except Exception:
+            continue
+        if hit:
+            return hit
+    return None
 
 
 def _policy_in(policy, text):
@@ -1610,10 +1684,12 @@ def _on_policy_page(page, policy):
         text = _page_text(page)
         if not _policy_in(policy, text):
             return False
+        labels = _marked_labels(page.url)
+        if labels:  # you circled where the due date is on this site: that spot must be showing
+            return any(l.lower() in text.lower() for l in labels)
         if BILLING_RE.search(text):
             return True
-        labels = _marked_labels(page.url)
-        return bool(labels) and any(l.lower() in text.lower() for l in labels)
+        return False
     except Exception:
         return False
 
@@ -1635,7 +1711,8 @@ SIGNIN_TROUBLE = re.compile(r"bitwarden|rejected|code|authenticator", re.I)
 # doesn't know), the worker pauses, texts the admin, and shows the live browser
 # on the Due-date Reminders page. Clicks and typing there drive this browser; the
 # steps are saved per site so next time no help (and no AI) is needed.
-HELP_WAIT_MIN = int(os.getenv("DUE_HELP_WAIT_MIN", "10"))
+# 0 (default) = wait until someone takes over; it only moves on when you press Skip / Site is down
+HELP_WAIT_MIN = int(os.getenv("DUE_HELP_WAIT_MIN", "0"))
 HELP_KEYS = {"Enter", "Tab", "Escape", "Backspace", "Delete", "ArrowDown", "ArrowUp", "ArrowLeft",
              "ArrowRight", "Home", "End", "PageUp", "PageDown", "Space"}
 _help_snooze_until = 0.0
@@ -1675,6 +1752,25 @@ FOCUS_JS = r"""() => {
   return { tag: el.tagName.toLowerCase(), id: el.id || "", name: el.getAttribute("name") || "",
     placeholder: el.placeholder || "", text: "", secret: (el.type || "").toLowerCase() === "password" };
 }"""
+
+
+def _mark_text(page, box):
+    """Words inside the spot you circled, in the page or a frame under it."""
+    out = []
+    for fr in page.frames:
+        try:
+            off = (0, 0)
+            if fr != page.main_frame:
+                b = fr.frame_element().bounding_box()
+                if not b:
+                    continue
+                off = (b["x"], b["y"])
+            t = fr.evaluate(MARK_TEXT_JS, [box[0] - off[0], box[1] - off[1], box[2] - off[0], box[3] - off[1]])
+            if t:
+                out.append(t)
+        except Exception:
+            continue
+    return " | ".join(out)[:300]
 
 
 def _point(page, x, y):
@@ -1719,7 +1815,7 @@ def ask_for_help(ctx, page, task, question, forced=False):
     """Returns (result, page, steps). result: done | skip | timeout | snoozed.
     forced: the admin pressed Take control (no snooze, no text message)."""
     global _help_snooze_until
-    if not forced and time.time() < _help_snooze_until:
+    if not forced and HELP_WAIT_MIN > 0 and time.time() < _help_snooze_until:
         return "snoozed", page, []
     if not forced and page.url.startswith("http"):
         check_down(page)  # a site in maintenance isn't something you can help with
@@ -1741,13 +1837,14 @@ def _help_loop(ctx, page, task, question, forced):
     api("/reminders/help/open", {"id": hid, "computer": NAME, "carrier": names[0] if names else "",
                                  "policy": policy, "question": question, "url": page.url,
                                  "screenshot": _shot(page), "quiet": forced})
-    steps, deadline, last_frame = [], time.time() + HELP_WAIT_MIN * 60, time.time()
+    wait = HELP_WAIT_MIN * 60 if HELP_WAIT_MIN > 0 else float("inf")
+    steps, deadline, last_frame = [], time.time() + wait, time.time()
     hints_given = task.setdefault("_hints_given", [])
     choose = None  # a dropdown the admin clicked: its options, shown on the admin page
     while time.time() < deadline:
         acts = api("/reminders/help/take", {"id": hid}).get("actions") or []
         for a in acts:
-            deadline = max(deadline, time.time() + HELP_WAIT_MIN * 60)  # someone is helping
+            deadline = max(deadline, time.time() + wait)  # someone is helping
             t = a.get("type")
             if t == "down":  # admin looked and says the site is down
                 api("/reminders/help/close", {"id": hid, "status": "down"})
@@ -1835,7 +1932,7 @@ def _help_loop(ctx, page, task, question, forced):
                 elif t == "mark":  # you drew around something: remember what's in that spot
                     box = [float(a["x"]), float(a["y"]), float(a.get("x2") or a["x"]), float(a.get("y2") or a["y"])]
                     box = [min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3])]
-                    near = page.evaluate(MARK_TEXT_JS, box)
+                    near = _mark_text(page, box)
                     add_hint(page.url, str(a.get("text") or "").strip() or "The billing information is here", near)
                     hints_given.append(f"{a.get('text') or 'look here'} (near: {near[:120]})")
             except Exception as e:
@@ -2041,7 +2138,6 @@ def run_agent(ctx, page, task, recipe_key="agent"):
           try:
             live.defer = False
             live.say(f"AI is looking for policy {policy}" + (f" · last: {history[-1]}" if history else ""), cur)
-            live.defer = True  # from here a Take control waits for this step to be recorded
             err, _ = sign_in_if_needed(cur, (urlparse(cur.url).hostname or host), carrier, home_host=host)
             if err and ai_signin < 2:  # let the AI look at the screen and sign in before asking you
                 ai_signin += 1
@@ -2055,13 +2151,21 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                     return {"error": err, **read_page(cur)}
                 helped = True
                 continue
-            if _on_policy_page(cur, policy):
+            tips = site_hints(cur.url, start)
+            mark = _find_mark(cur) if _policy_in(policy, _page_text(cur)) else None
+            # With your own tips for this site the AI decides when it's there (so it can follow them,
+            # e.g. "open the Billing tab"), unless the spot you circled is already showing
+            own_tips = _user_hints(cur.url) or _user_hints(start)
+            if _on_policy_page(cur, policy) and (mark or not own_tips):
                 break
-            time.sleep(random.uniform(1.0, 2.5))  # look at the page like a person before acting
+            if mark:
+                history.append(f"(the spot the agency circled is on screen now: {mark['text'][:200]})")
+            _wait_live(cur, random.uniform(1.0, 2.5))  # look at the page like a person before acting
             obs = _observe(cur)
             shot = _ai_shot(cur)
             act = _ai_wait(cur, ai_next_action, policy, names, obs, history,
-                           "\n".join(filter(None, [site_hints(cur.url), *task.get("_hints_given", []), lessons])), shot)
+                           "\n".join(filter(None, [tips, *task.get("_hints_given", [])])) +
+                           (f"\n\n{lessons}" if lessons else ""), shot)
             kind = act.get("action")
             by_i = {e["i"]: e for e in obs["elements"]}
             log(f"[agent] {site}: AI -> {json.dumps(act)[:160]}")
@@ -2116,13 +2220,16 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 try:
                     loc = _tpi(cur, el["i"])
                     before = len(ctx.pages)
-                    time.sleep(random.uniform(0.4, 1.2))  # people pause before acting
+                    _wait_live(cur, random.uniform(0.4, 1.2))  # people pause before acting
+                    live.defer = True  # a Take control waits only for this one action
                     if kind == "type":
                         human_type(loc, text)
                         if act.get("enter"):
                             loc.press("Enter")
                     else:
                         human_click(loc)
+                    steps.append(step)
+                    live.defer = False
                     settle(cur, 3000)
                     if len(ctx.pages) > before:
                         cur = ctx.pages[-1]
@@ -2139,8 +2246,11 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 step = {"do": "select", "target": _desc(el), "option": opt}
                 history.append(f"select [{el['i']}] {el['aria'] or el['name'] or el['id']!r} -> {opt!r}")
                 try:
-                    time.sleep(random.uniform(0.4, 1.0))
+                    _wait_live(cur, random.uniform(0.4, 1.0))
+                    live.defer = True
                     _tpi(cur, el["i"]).select_option(label=opt)
+                    steps.append(step)
+                    live.defer = False
                     settle(cur, 2500)
                 except Exception as e:
                     history.append(f"  -> failed: {str(e)[:80]}")
@@ -2151,14 +2261,19 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                     history.append("(goto needs https://)")
                     continue
                 history.append(f"goto {step['url']}")
+                live.defer = True
                 cur.goto(step["url"], wait_until="domcontentloaded", timeout=45000)
+                steps.append(step)
+                live.defer = False
                 settle(cur)
             else:
                 step = {"do": "back"}
                 history.append("back")
+                live.defer = True
                 cur.go_back(wait_until="domcontentloaded", timeout=30000)
+                steps.append(step)
+                live.defer = False
                 settle(cur)
-            steps.append(step)
           except TakeOver:
             stuck, took = "You took control", True
             break
@@ -2751,13 +2866,14 @@ def start_screen():
     return False
 
 
-def take_over(ctx, task):
-    """Admin pressed Take control outside the AI loop (signing in, saved steps, search)."""
+def take_over(ctx, task, question=None):
+    """Admin pressed Take control outside the AI loop (signing in, saved steps, search),
+    or something broke and it waits for you (question set)."""
     page = ctx.pages[-1] if ctx.pages else ctx.new_page()
     policy = task.get("policy") or (task.get("search") or {}).get("policy") or ""
     res, page, steps = ask_for_help(ctx, page, {**task, "policy": policy},
-                                    f"You have control. Click through to policy {policy}'s amount due, "
-                                    "then press Done, or Let AI continue.", forced=True)
+                                    question or f"You have control. Click through to policy {policy}'s amount "
+                                                "due, then press Done, or Let AI continue.", forced=not question)
     if res == "resume":  # the AI takes it from the page you left it on (not saved as the site's steps)
         return run_agent(ctx, page, {**task, "policy": policy, "portal": page.url, "here": True},
                          recipe_key="_resumed")
@@ -2860,7 +2976,15 @@ def main():
                         except TakeOver:
                             result = take_over(ctx, task)
                         except Exception as e:
-                            result = {"error": f"{type(e).__name__}: {e}"[:300], **read_page(page)}
+                            log(f"[policy] {task['id']}: {type(e).__name__}: {e}"[:300])
+                            try:  # don't move on by itself: show it and wait for you
+                                result = take_over(ctx, task, f"Something went wrong ({type(e).__name__}: "
+                                                              f"{str(e)[:100]}). Take over and open the policy's "
+                                                              "amount due, then press Done, or press Skip.")
+                            except (Stopped, TakeOver):
+                                result = {"error": f"{type(e).__name__}: {e}"[:300], **read_page(page)}
+                            except SiteDown as e2:
+                                result = {"error": f"SITE_DOWN: {e2}"[:300], "text": ""}
                         # Close extra tabs a carrier site opened so the next check starts clean
                         for extra in ctx.pages[1:]:
                             if extra is not page:

@@ -33,25 +33,6 @@ export async function GET(req: NextRequest) {
       help: (help as { help?: unknown[] }).help || [],
     });
   }
-  // Live cloud browser: what it's doing now + any help request (one call for the page)
-  if (req.nextUrl.searchParams.get("live")) {
-    const opts = {
-      headers: { "X-Office-Key": KEY },
-      cache: "no-store" as const,
-    };
-    const [live, help] = await Promise.all([
-      fetch(`${ASTRAL}/reminders/live?watch=1`, opts)
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-      fetch(`${ASTRAL}/reminders/help`, opts)
-        .then((r) => (r.ok ? r.json() : {}))
-        .catch(() => ({})),
-    ]);
-    return NextResponse.json({
-      live,
-      help: (help as { help?: unknown[] }).help || [],
-    });
-  }
   // Cloud browser waiting for a person's help (live screenshot)
   if (req.nextUrl.searchParams.get("help")) {
     const r = await fetch(`${ASTRAL}/reminders/help`, {
@@ -92,7 +73,7 @@ export async function POST(req: NextRequest) {
       { error: "OFFICE_CAPTURE_KEY not set" },
       { status: 500 },
     );
-  const { id, action, by, host, code, act, control } = await req
+  const { id, action, by, host, code, act, control, date } = await req
     .json()
     .catch(() => ({}));
 
@@ -120,25 +101,29 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(data, { status: res.status });
   }
 
-  // Put today's open checks back in the cloud browser's queue
+  // Put open checks back in the cloud browser's queue (one card, or every open card that day)
   if (action === "recheck") {
+    let payload: Record<string, unknown> = { all_open: true };
+    if (id) {
+      payload = { ids: [String(id)] };
+    } else if (typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      const day = await fetch(`${ASTRAL}/reminders/day?date=${date}`, {
+        headers: { "X-Office-Key": KEY },
+        cache: "no-store",
+      })
+        .then((r) => (r.ok ? r.json() : {}))
+        .catch(() => ({}));
+      const ids = ((day as { checks?: { _id: string; status: string }[] }).checks || [])
+        .filter((c) => c.status === "review" || c.status === "pending")
+        .map((c) => String(c._id));
+      if (!ids.length)
+        return NextResponse.json({ error: "Nothing open on that day" }, { status: 400 });
+      payload = { ids };
+    }
     const res = await fetch(`${ASTRAL}/reminders/recheck`, {
       method: "POST",
       headers: { "X-Office-Key": KEY, "Content-Type": "application/json" },
-      body: JSON.stringify(id ? { ids: [String(id)] } : { all_open: true }),
-    });
-    const data = await res.json().catch(() => ({}));
-    return NextResponse.json(data, { status: res.status });
-  }
-
-  // Take control / Stop task / Pause / Resume for the live cloud browser
-  if (action === "live") {
-    if (!["take", "stop", "pause", "resume"].includes(control))
-      return NextResponse.json({ error: "Bad request" }, { status: 400 });
-    const res = await fetch(`${ASTRAL}/reminders/live/control`, {
-      method: "POST",
-      headers: { "X-Office-Key": KEY, "Content-Type": "application/json" },
-      body: JSON.stringify({ control }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
     return NextResponse.json(data, { status: res.status });
