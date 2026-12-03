@@ -1461,9 +1461,13 @@ def ai_next_action(policy, names, obs, history, hints="", shot=""):
         "<date> for the amount of <amount>', 'Amount Due', 'Outstanding Invoice Due on', 'Next Installment', "
         "'Current Balance'. The billing summary is often in a side box or corner. If the page shows a "
         "DIFFERENT policy number, it's the wrong policy: go back and search.\n"
-        "5. If the information may be further down, scroll. If the page is still loading, wait. Don't repeat "
-        "an action that changed nothing.\n"
-        "6. The agency is licensed only in Texas: whenever a page asks for a state, choose Texas (TX).\n"
+        "5. Once the policy is open, LOOK FOR THE DUE DATE LIKE A PERSON: open the Billing / Payments / "
+        "Payment Schedule tab, scroll down, expand sections. Never give up while the policy is open and you "
+        "haven't tried the billing tab and scrolling. If the page is still loading, wait. Don't repeat an "
+        "action that changed nothing.\n"
+        "6. Use as few steps as possible. If a past example below shows a shorter way, do it that way. Move "
+        "around by clicking on the site; don't use goto to jump to other websites.\n"
+        "7. The agency is licensed only in Texas: whenever a page asks for a state, choose Texas (TX).\n"
         "Answer JSON only, one of:\n"
         '{"action":"login","user":N|null,"pass":N|null,"submit":N|null}  (sign-in form: give the box numbers; '
         "the computer types the saved username and password itself)\n"
@@ -1478,6 +1482,9 @@ def ai_next_action(policy, names, obs, history, hints="", shot=""):
         '{"action":"fail","reason":"..."}  (policy not found, or the site can\'t do it)\n\n'
         + f"Your previous actions:\n{chr(10).join(history[-10:]) or '(none)'}\n\n"
         f"URL: {obs['url']}\nTitle: {obs['title']}\n\nPage text (start):\n{obs['text']}\n\n"
+        + (f"Billing lines found anywhere on this page (scroll to see them):\n" + "\n".join(obs["due"]) + "\n\n"
+           if obs.get("due") else "")
+        + 
         f"Numbered elements:\n{els}"
     )
     content = [{"type": "text", "text": prompt}]
@@ -1687,15 +1694,120 @@ def _on_policy_page(page, policy):
         labels = _marked_labels(page.url)
         if labels:  # you circled where the due date is on this site: that spot must be showing
             return any(l.lower() in text.lower() for l in labels)
-        if BILLING_RE.search(text):
-            return True
-        return False
+        return _has_due(text)
     except Exception:
         return False
 
 
 BILLING_RE = re.compile(r"amount due|next amount due|payment due|next due|due date|due on|amount outstanding|outstanding invoice|invoice due|current due|minimum due|balance due|past due|installment|next payment|last payment|amount owed|"
                         r"current due|minimum due|balance due", re.I)
+
+
+_DATE = (r"(?:\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2}|"
+         r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4})")
+_DUE_WORDS = r"(?:due|next payment|next installment|installment|amount owed|balance|invoice|payment schedule)"
+DUE_DATE_RE = re.compile(rf"{_DUE_WORDS}[\s\S]{{0,120}}?{_DATE}|{_DATE}[^\n]{{0,40}}?{_DUE_WORDS}", re.I)
+
+
+def _has_due(text):
+    """A due / payment word with a date right next to it: the billing info is really showing."""
+    return bool(DUE_DATE_RE.search(text or ""))
+
+
+def _due_lines(text, n=8):
+    """Billing lines anywhere on the page (also below the screen), for the AI to look at."""
+    out = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line and len(line) < 200 and re.search(_DUE_WORDS, line, re.I) and line not in out:
+            out.append(line)
+        if len(out) >= n:
+            break
+    return out
+
+
+# Tabs / links where carriers keep the due date. Tried in this order once the policy is open.
+DIG_TABS = ["Billing", "Billing & Payments", "Billing and Payments", "Payments", "Payment Schedule",
+            "Billing Summary", "Billing Information", "Installments", "Account Summary", "Billing History", "Invoices"]
+
+
+def _dig_for_due(page):
+    """On the policy but no due date yet: open the billing tab and scroll through, like a person.
+    Returns the tab clicked (for the saved steps), "" if scrolling alone found it, or None."""
+    for fr in page.frames:
+        try:
+            fr.evaluate(SCROLL_ALL_JS)
+        except Exception:
+            pass
+    if _has_due(_page_text(page)):
+        return ""
+    for fr in page.frames:
+        try:
+            hit = fr.evaluate(CLICK_TAB_JS, DIG_TABS)
+        except Exception:
+            hit = None
+        if hit:
+            log(f"[agent] opened the {hit} tab to look for the due date")
+            settle(page, 4000)
+            for f2 in page.frames:
+                try:
+                    f2.evaluate(SCROLL_ALL_JS)
+                except Exception:
+                    pass
+            return hit
+    return None
+
+
+def _portal_override(names):
+    """DUE_PORTALS on Railway: {"EXCELLENT": "https://isiapp.excellentins.com/..."} (a word of the
+    carrier's name -> where to start). Wins over everything else."""
+    try:
+        table = json.loads(os.getenv("DUE_PORTALS") or "{}")
+    except Exception:
+        return None
+    joined = " ".join(_norm_js(n) for n in names or [])
+    for key, url in table.items():
+        if _norm_js(key) and _norm_js(key) in joined and str(url).startswith("https://"):
+            return url
+    return None
+
+
+def _root(url):
+    u = urlparse(url or "")
+    return f"{u.scheme}://{u.netloc}/" if u.scheme and u.netloc else url
+
+
+def _compact(steps):
+    """Drop wasted steps before saving: a step undone by Back, the same click twice in a row,
+    and typing that was typed over later in the same box."""
+    out = []
+    for st in steps:
+        if st.get("do") == "back" and out and not out[-1].get("login"):
+            out.pop()
+            continue
+        if out and st.get("do") == "click" and out[-1].get("do") == "click" and out[-1].get("target") == st.get("target"):
+            continue
+        if st.get("do") == "type":
+            out = [o for o in out if not (o.get("do") == "type" and o.get("target") == st.get("target")
+                                          and not o.get("enter"))]
+        out.append(st)
+    return out
+
+
+def _reset_learning():
+    """DUE_RESET_LEARNING on Railway (any value but 0): forget every saved step, tip, mark and
+    remembered website on this computer, once per value (set it to 2 to reset again later)."""
+    stamp = os.getenv("DUE_RESET_LEARNING", "0").strip()
+    if stamp in ("", "0"):
+        return
+    data = recipes()
+    if data.get("_reset") == stamp:
+        return
+    os.makedirs(DATA, exist_ok=True)
+    with open(RECIPES, "w") as f:
+        json.dump({"_migrated": True, "_reset": stamp}, f)  # _migrated: don't re-send old steps to astral
+    _lesson_cache.clear()
+    log(f"[learn] RESET: forgot all saved steps, tips, marks and websites on this computer ({stamp})")
 
 
 def shows_billing(result, policy):
@@ -2068,7 +2180,7 @@ def _remember_portal(names, url):
 def run_agent(ctx, page, task, recipe_key="agent"):
     policy, names = task["policy"], task.get("names") or []
     carrier = names[0] if names else "this carrier"
-    start = task.get("portal") or _portal_memory(names) or vault.site_for(names)
+    start = _portal_override(names) or task.get("portal") or _portal_memory(names) or vault.site_for(names)
     helped = False
 
     if not start:
@@ -2108,6 +2220,7 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         home = page.url
         saved = None if err else _saved_steps(site, recipe_key)
 
+    saved_failed = False
     # 1) Saved steps for this site: no AI
     if saved:
         live.say(f"Following the {len(saved)} saved steps for {site}", page)
@@ -2123,14 +2236,17 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 return out
             if cur is not page:
                 cur.close()
+            saved_failed = True
+            log(f"[agent] {site}: saved steps didn't reach the due date, AI takes over")
         except Exception as e:
+            saved_failed = True
             log(f"[agent] {site}: saved steps failed ({e}), asking AI")
         page.goto(home, wait_until="domcontentloaded", timeout=45000)
         settle(page)
 
     # 2) AI drives the site, one action at a time; a person helps when it's stuck
     cur, history, steps = page, [], []
-    ai_signin = 0
+    ai_signin, gave_up, done_no_due, dug = 0, 0, 0, set()
     lessons = _lessons_text(site)
     for _round in range(int(os.getenv("DUE_AGENT_ROUNDS", "4"))):  # AI, a person helps, AI again...
         stuck, took = None, False
@@ -2160,8 +2276,19 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 break
             if mark:
                 history.append(f"(the spot the agency circled is on screen now: {mark['text'][:200]})")
+            elif cur.url not in dug and _policy_in(policy, _page_text(cur)) and not _has_due(_page_text(cur)):
+                dug.add(cur.url)
+                tab = _dig_for_due(cur)
+                if tab:
+                    steps.append({"do": "click", "target": {"tag": "", "id": "", "name": "", "placeholder": "",
+                                                            "text": tab}})
+                    history.append(f"click {tab!r} (opened the billing tab to find the due date)")
+                    continue
+                if tab == "":
+                    history.append("(scrolled the policy page: the due date is further down)")
             _wait_live(cur, random.uniform(1.0, 2.5))  # look at the page like a person before acting
             obs = _observe(cur)
+            obs["due"] = _due_lines(_page_text(cur))
             shot = _ai_shot(cur)
             act = _ai_wait(cur, ai_next_action, policy, names, obs, history,
                            "\n".join(filter(None, [tips, *task.get("_hints_given", [])])) +
@@ -2171,8 +2298,13 @@ def run_agent(ctx, page, task, recipe_key="agent"):
             log(f"[agent] {site}: AI -> {json.dumps(act)[:160]}")
             if kind == "done":
                 ptext = _page_text(cur)
-                if _policy_in(policy, ptext):
+                if _policy_in(policy, ptext) and (_has_due(ptext) or done_no_due >= 2):
                     break
+                if _policy_in(policy, ptext):
+                    done_no_due += 1
+                    history.append("(done refused: the policy is open but no due date with a date is showing. "
+                                   "Open the Billing / Payments tab and scroll down to find it)")
+                    continue
                 others = _other_policies(ptext, policy)
                 history.append(f"(done refused: this page doesn't show policy {policy}"
                                + (f", it shows {', '.join(others[:3])}" if others else "")
@@ -2191,6 +2323,11 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 problem = _ai_login(cur, act, by_i, host, carrier)
                 if problem:
                     history.append(f"  -> {problem}")
+                continue
+            if kind == "fail" and gave_up < 2:
+                gave_up += 1
+                history.append(f"(don't give up yet: {act.get('reason') or ''}. Try another way: the search box, "
+                               "the Billing / Payments tab, scrolling down, or the menu)")
                 continue
             if kind == "fail" or kind not in ("click", "type", "select", "goto", "back"):
                 stuck = f"AI couldn't find the policy: {act.get('reason') or kind}"
@@ -2260,6 +2397,10 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 if not step["url"].startswith("https://"):
                     history.append("(goto needs https://)")
                     continue
+                allowed = step["url"].split("?")[0] in (start.split("?")[0], home.split("?")[0]) or step["url"] in tips
+                if not allowed:
+                    history.append(f"(refused goto {step['url'][:80]}: stay on this site and click your way there)")
+                    continue
                 history.append(f"goto {step['url']}")
                 live.defer = True
                 cur.goto(step["url"], wait_until="domcontentloaded", timeout=45000)
@@ -2312,12 +2453,16 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         # Replayed next time with no AI: the steps after signing in, with the policy number
         # as a placeholder, when they work for any policy (they use the policy number, or
         # they start from a policy page, like clicking the Billing tab)
+        steps = _compact(steps)
         replay_steps = [st for st in steps if not st.get("login")]
         uses_policy = any(st.get("text") == "{policy}" or (st.get("target") or {}).get("text") == "{policy}"
                           for st in replay_steps)
         replay = bool(replay_steps) and (uses_policy or recipe_key == "agent_after_lookup")
+        if replay and saved and not saved_failed and len(saved) <= len(replay_steps):
+            replay = False  # the saved way still works and is as short: keep it
         if replay:
             save_recipe(site, recipe_key, replay_steps)
+            log(f"[learn] {site}: new saved way, {len(replay_steps)} steps")
         # Every run that got there (with your help or not) is an example for the AI next time
         _save_lesson(site, policy, steps, "person" if helped else "AI", True,
                      replay=replay and recipe_key != "_resumed", key=recipe_key)
@@ -2880,6 +3025,7 @@ def take_over(ctx, task, question=None):
     if res != "done":
         return {"error": "Taken over from the admin page and not finished", **read_page(page)}
     if steps:
+        steps = _compact(steps)
         site = site_domain(urlparse(steps[0].get("url") or page.url).hostname or "")
         replay_steps = [st for st in steps if not st.get("login")]
         replay = task.get("mode") == "agent" and any(
@@ -2923,6 +3069,10 @@ def main():
         except Exception as e:
             log(f"[vault] NOT WORKING: {e}")
         try:
+            _reset_learning()
+        except Exception as e:
+            log(f"[learn] couldn't reset: {e}")
+        try:
             _migrate_recipes()
         except Exception as e:
             log(f"[learn] couldn't move saved steps: {e}")
@@ -2956,6 +3106,11 @@ def main():
                         try:
                             if task.get("mode") == "agent":
                                 result = run_agent(ctx, page, task)
+                            elif os.getenv("DUE_AI_ONLY", "0") == "1":
+                                # Ignore the old saved lookups: the AI (and you) learn every site fresh
+                                pol = task.get("policy") or (task.get("search") or {}).get("policy") or ""
+                                result = run_agent(ctx, page, {**task, "policy": pol, "mode": "agent",
+                                                               "portal": task.get("portal") or _root(task.get("url"))})
                             else:
                                 result = run_policy(ctx, page, task)
                                 # The saved lookup didn't reach the billing page (site changed,
