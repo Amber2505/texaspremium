@@ -73,9 +73,21 @@ export async function POST(req: NextRequest) {
       { error: "OFFICE_CAPTURE_KEY not set" },
       { status: 500 },
     );
-  const { id, action, by, host, code, act, control, date } = await req
+  const { id, action, by, host, code, act, control, date, undo } = await req
     .json()
     .catch(() => ({}));
+
+  // Update Matrix (or Put back) on a card: you approved it, the cloud browser does it
+  if (action === "am_update") {
+    if (!id) return NextResponse.json({ error: "Bad request" }, { status: 400 });
+    const res = await fetch(`${ASTRAL}/reminders/am-update`, {
+      method: "POST",
+      headers: { "X-Office-Key": KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ id: String(id), by: String(by || ""), undo: !!undo }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return NextResponse.json(data, { status: res.status });
+  }
 
   // Take control / Stop task / Pause / Resume for the live cloud browser
   if (action === "live") {

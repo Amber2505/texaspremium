@@ -1452,17 +1452,19 @@ def ai_next_action(policy, names, obs, history, hints="", shot=""):
         "1. SIGNED IN FIRST. If the screen shows a sign-in form (username / email / password boxes), answer "
         "login with those box numbers. Never look for or search a policy before you are signed in. Signs you "
         "are signed in: a log out / sign out link, 'Logged in as', the agent's name or number, a dashboard.\n"
-        f"2. SEARCH BY THE NUMBER. Type the full policy number {policy} into the policy search box "
+        f"2. SEARCH BY THE NUMBER. Every site has a search box (often at the top of the page). Type the full "
+        f"policy number {policy} into it "
         "('Policy #', 'Policy Number', 'Quick Search', 'Find', 'Search'), then run the search. Never open a "
         "policy from a recent / list / dashboard just because it's there or first.\n"
-        f"3. Open only a result whose policy number is {policy} (an ending like -00 or -01 is fine). "
-        "If the results show only other numbers, search again or fail.\n"
+        f"3. Most sites first show a list or folder of policies: open only the one whose policy number is "
+        f"{policy} (an ending like -00 or -01 is fine). If the results show only other numbers, search again.\n"
         f"4. DONE only when the page shows policy {policy} AND its billing, e.g. 'The next payment is due by "
         "<date> for the amount of <amount>', 'Amount Due', 'Outstanding Invoice Due on', 'Next Installment', "
         "'Current Balance'. The billing summary is often in a side box or corner. If the page shows a "
         "DIFFERENT policy number, it's the wrong policy: go back and search.\n"
-        "5. Once the policy is open, LOOK FOR THE DUE DATE LIKE A PERSON: open the Billing / Payments / "
-        "Payment Schedule tab, scroll down, expand sections. Never give up while the policy is open and you "
+        "5. Once the policy is open, LOOK FOR THE DUE DATE LIKE A PERSON: go through the tabs (Summary, "
+        "Vehicles, Drivers, Billing / Payments / Payment Schedule), scroll down, expand sections. If there is "
+        "no due date (paid in full), the renewal / expiration date is what to find. Never give up while the policy is open and you "
         "haven't tried the billing tab and scrolling. If the page is still loading, wait. Don't repeat an "
         "action that changed nothing.\n"
         "6. Use as few steps as possible. If a past example below shows a shorter way, do it that way. Move "
@@ -1728,33 +1730,50 @@ def _due_lines(text, n=8):
 
 # Tabs / links where carriers keep the due date. Tried in this order once the policy is open.
 DIG_TABS = ["Billing", "Billing & Payments", "Billing and Payments", "Payments", "Payment Schedule",
-            "Billing Summary", "Billing Information", "Installments", "Account Summary", "Billing History", "Invoices"]
+            "Billing Summary", "Billing Information", "Installments", "Account Summary", "Billing History", "Invoices",
+            # then the rest of the policy, like a person looking through every tab
+            "Summary", "Policy Summary", "Overview", "Policy Details", "Policy Info", "Coverages", "Coverage",
+            "Vehicles", "Drivers", "Renewal", "History", "Transactions"]
 
 
-def _dig_for_due(page):
-    """On the policy but no due date yet: open the billing tab and scroll through, like a person.
-    Returns the tab clicked (for the saved steps), "" if scrolling alone found it, or None."""
+def _scroll_all(page):
     for fr in page.frames:
         try:
             fr.evaluate(SCROLL_ALL_JS)
         except Exception:
             pass
+
+
+def _dig_for_due(page):
+    """On the policy but no due date yet: scroll, then open the tabs one by one (Billing
+    first, then Summary, Vehicles, Drivers...) and scroll each, like a person, until a due
+    date shows. Returns the tab that showed it (for the saved steps), "" if scrolling alone
+    found it, or None."""
+    _scroll_all(page)
     if _has_due(_page_text(page)):
         return ""
-    for fr in page.frames:
-        try:
-            hit = fr.evaluate(CLICK_TAB_JS, DIG_TABS)
-        except Exception:
-            hit = None
-        if hit:
-            log(f"[agent] opened the {hit} tab to look for the due date")
-            settle(page, 4000)
-            for f2 in page.frames:
-                try:
-                    f2.evaluate(SCROLL_ALL_JS)
-                except Exception:
-                    pass
+    tried = 0
+    for name in DIG_TABS:
+        if tried >= 8:
+            break
+        hit = None
+        for fr in page.frames:
+            try:
+                hit = fr.evaluate(CLICK_TAB_JS, [name])
+            except Exception:
+                hit = None
+            if hit:
+                break
+        if not hit:
+            continue
+        tried += 1
+        live.say(f"Looking in the {hit} tab for the due date", page)
+        settle(page, 3500)
+        _scroll_all(page)
+        if _has_due(_page_text(page)):
+            log(f"[agent] found the due date in the {hit} tab")
             return hit
+    log(f"[agent] looked through {tried} tabs, no due date yet")
     return None
 
 
@@ -1916,9 +1935,32 @@ def _on_login(page):
     return False
 
 
+_cdp = {}  # page -> its DevTools session, for fast screenshots
+
+
 def _shot(page):
+    """Screenshot for the admin page, fast. Playwright's page.screenshot waits for fonts
+    and a quiet page (up to 30s on busy carrier sites), which froze the live view and
+    made Take control show "Waiting for the screen". Chrome's own capture doesn't wait."""
     try:
-        return base64.b64encode(page.screenshot(type="jpeg", quality=40)).decode()
+        if page.is_closed():
+            return ""
+    except Exception:
+        return ""
+    try:
+        cdp = _cdp.get(id(page))
+        if cdp is None:
+            cdp = page.context.new_cdp_session(page)
+            _cdp.clear() if len(_cdp) > 20 else None
+            _cdp[id(page)] = cdp
+        r = cdp.send("Page.captureScreenshot", {"format": "jpeg", "quality": 45})
+        if r and r.get("data"):
+            return r["data"]
+    except Exception:
+        _cdp.pop(id(page), None)
+    try:
+        return base64.b64encode(page.screenshot(type="jpeg", quality=40, timeout=4000,
+                                                animations="disabled", caret="hide")).decode()
     except Exception:
         return ""
 
@@ -2007,7 +2049,9 @@ def _help_loop(ctx, page, task, question, forced):
                 elif t == "type":
                     text = str(a.get("text") or "")
                     focused = page.evaluate(FOCUS_JS)
-                    page.keyboard.type(text, delay=random.randint(15, 40))
+                    for ch in text:  # one key at a time, like a person
+                        page.keyboard.type(ch)
+                        time.sleep(random.uniform(0.05, 0.16))
                     if focused and not focused.pop("secret", False):
                         prev = steps[-1] if steps and steps[-1]["do"] == "type" and steps[-1]["target"] == focused else None
                         full = (prev["text"] if prev and prev["text"] != "{policy}" else (policy if prev else "")) + text
@@ -2921,6 +2965,153 @@ def run_txreport(ctx, page, task):
         return done(False, error=f"{type(e).__name__}: {e}"[:200])
 
 
+# ---------------- Update a policy in AgencyMatrix (you approved it on the card) ----------------
+AM_ROW_EDIT_JS = r"""(policy) => {
+  const n = (s) => (s || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const p = n(policy), base = n(policy.replace(/[-\s]\d{2,4}\s*$/, ""));
+  document.querySelectorAll("[data-tpam]").forEach((e) => e.removeAttribute("data-tpam"));
+  for (const tr of document.querySelectorAll("tr")) {
+    if (tr.querySelector("tr")) continue;  // the innermost row only
+    const t = n(tr.innerText);
+    if (!(t.includes(p) || (base.length >= 6 && t.includes(base)))) continue;
+    const b = [...tr.querySelectorAll("a, button, input[type=button], input[type=submit], span")]
+      .find((e) => ((e.innerText || e.value || "").trim().toLowerCase() === "edit") && e.offsetParent !== null);
+    if (b) { b.setAttribute("data-tpam", "edit"); return { ok: true, row: tr.innerText.replace(/\s+/g, " ").slice(0, 300) }; }
+  }
+  return { ok: false };
+}"""
+
+AM_FORM_JS = r"""() => {
+  const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const want = { due: /^payment due day:?$/, eff: /^eff(ective)? date:?$/, exp: /^exp(iration)? date:?$/,
+                 pol: /^policy number:?$/ };
+  document.querySelectorAll("[data-tpam]").forEach((e) => e.removeAttribute("data-tpam"));
+  const out = {};
+  for (const cell of document.querySelectorAll("td, th, label, span, div, b")) {
+    if (cell.children.length > 3) continue;
+    const t = norm(cell.innerText);
+    for (const [k, re] of Object.entries(want)) {
+      if (out[k] !== undefined || !re.test(t)) continue;
+      let inp = null;
+      const row = cell.closest("tr");
+      if (row) inp = row.querySelector("input[type=text], input:not([type])");
+      for (let nx = cell.nextElementSibling, i = 0; !inp && nx && i < 3; nx = nx.nextElementSibling, i++)
+        inp = nx.matches("input") ? nx : nx.querySelector("input[type=text], input:not([type])");
+      if (inp && inp.offsetParent !== null) { inp.setAttribute("data-tpam", k); out[k] = inp.value.trim(); }
+    }
+  }
+  const save = [...document.querySelectorAll("input[type=submit], input[type=button], button, a")]
+    .find((e) => (e.value || e.innerText || "").trim().toLowerCase() === "save" && e.offsetParent !== null);
+  if (save) save.setAttribute("data-tpam", "save");
+  out.save = !!save;
+  return out;
+}"""
+
+
+def _am_find_frame(page, js, arg=None, key="ok"):
+    """Run js in the page and its frames; the first frame where it found what it looked for."""
+    for fr in page.frames:
+        try:
+            r = fr.evaluate(js, arg) if arg is not None else fr.evaluate(js)
+        except Exception:
+            continue
+        if r and r.get(key):
+            return fr, r
+    return None, None
+
+
+def run_amupdate(ctx, page, task):
+    """task: {"id", "custId", "policy", "set": {"due_day", "eff", "exp"}, "undo"}.
+    Opens the customer in AgencyMatrix, Edit on that policy's row, types the new Payment Due
+    Day / Eff Date / Exp Date like a person, saves, and checks the row shows them."""
+    policy, cust = task.get("policy") or "", str(task.get("custId") or "").strip()
+    want = {k: str(v) for k, v in (task.get("set") or {}).items() if v not in (None, "")}
+
+    def done(ok, error="", before=None, after=None):
+        try:
+            api("/reminders/am-update/done", {"id": task["id"], "ok": ok, "error": error[:300],
+                                               "before": before or {}, "after": after or {}})
+        except Exception as e:
+            log(f"[am-update] couldn't report back: {e}")
+        log(f"[am-update] {policy}: {'done' if ok else 'failed'} {error}")
+
+    try:
+        if not cust.isdigit():
+            return done(False, "No AgencyMatrix customer ID for this policy")
+        if not want:
+            return done(False, "Nothing to change")
+        page, err = _am_open(ctx, page, task, f"policy {policy}")
+        if err:
+            return done(False, err)
+        cust_url = f"{AM_HOME}customersDisplay.php?id={cust}"
+
+        def work(pg):
+            live.say(f"Opening {task.get('customer') or 'the customer'} in AgencyMatrix", pg)
+            pg.goto(cust_url, wait_until="domcontentloaded", timeout=45000)
+            settle(pg, 4000)
+            fr, r = _am_find_frame(pg, AM_ROW_EDIT_JS, policy)
+            if not fr:
+                return {"ok": False, "error": f"Policy {policy} isn't on the customer's Policies tab"}
+            live.say(f"Editing policy {policy}", pg)
+            human_click(fr.locator("[data-tpam=edit]").first)
+            settle(pg, 4000)
+            ffr, form = None, None
+            for _ in range(10):
+                ffr, form = _am_find_frame(pg, AM_FORM_JS, key="save")
+                if ffr and form.get("due") is not None:
+                    break
+                live.tick(pg)
+                pg.wait_for_timeout(700)
+            if not ffr or form.get("due") is None:
+                return {"ok": False, "error": "The Policy Edit form didn't open"}
+            # Safety: the form must be for this policy
+            n = lambda x: re.sub(r"[^A-Z0-9]", "", (x or "").upper())
+            if form.get("pol") and n(policy) not in n(form["pol"]) and n(form["pol"]) not in n(policy):
+                return {"ok": False, "error": f"The edit form shows policy {form['pol']}, not {policy}"}
+            before = {"due_day": form.get("due") or "", "eff": form.get("eff") or "", "exp": form.get("exp") or ""}
+            fields = {"due_day": "due", "eff": "eff", "exp": "exp"}
+            changed = {}
+            for k, v in want.items():
+                box = fields.get(k)
+                if not box or form.get(box) is None:
+                    continue
+                if (form.get(box) or "").lstrip("0") == v.lstrip("0"):
+                    continue  # already right
+                live.say(f"Typing the new {'Payment Due Day' if k == 'due_day' else k.upper() + ' date'}: {v}", pg)
+                loc = ffr.locator(f"[data-tpam={box}]").first
+                human_type(loc, v)
+                loc.press("Tab")  # closes a date picker
+                time.sleep(random.uniform(0.3, 0.7))
+                changed[k] = v
+            if not changed:
+                pg.goto(cust_url, wait_until="domcontentloaded", timeout=45000)  # leave without saving
+                return {"ok": True, "before": before, "after": before, "note": "already matched"}
+            live.say("Saving the policy in AgencyMatrix", pg)
+            time.sleep(random.uniform(0.5, 1.2))
+            human_click(ffr.locator("[data-tpam=save]").first)
+            settle(pg, 5000)
+            # Check: the policy row now shows the new values
+            pg.goto(cust_url, wait_until="domcontentloaded", timeout=45000)
+            settle(pg, 4000)
+            fr2, r2 = _am_find_frame(pg, AM_ROW_EDIT_JS, policy)
+            row = (r2 or {}).get("row") or ""
+            cells = row.split(" ")
+            missing = [k for k, v in changed.items()
+                       if (k == "due_day" and v.lstrip("0") not in [c.lstrip("0") for c in cells])
+                       or (k != "due_day" and v not in row and v.replace("/", "-") not in row)]  # row shows 12-04-2026
+            if missing:
+                return {"ok": False, "error": f"Saved, but the row doesn't show the new {', '.join(missing)} ({row[:120]})",
+                        "before": before}
+            return {"ok": True, "before": before, "after": {**before, **changed}}
+
+        out = _am_guarded(ctx, page, task, f"policy {policy}", work)
+        return done(bool(out.get("ok")), out.get("error", out.get("note", "")), out.get("before"), out.get("after"))
+    except (Stopped, SiteDown) as e:
+        return done(False, f"{type(e).__name__}: {e}")
+    except Exception as e:
+        return done(False, f"{type(e).__name__}: {e}")
+
+
 def run_policy(ctx, page, task):
     url = task["url"]
     host = (urlparse(url).hostname or "").lower()
@@ -3088,7 +3279,12 @@ def main():
                         break
                     task = api("/reminders/next", {"computer": NAME})
                     kind = task.get("type")
-                    if kind == "txreport":
+                    if kind == "amupdate":
+                        busy = True
+                        task.setdefault("names", ["AgencyMatrix"])
+                        live.start(task, f"Updating policy {task.get('policy')} in AgencyMatrix")
+                        run_amupdate(ctx, page, task)
+                    elif kind == "txreport":
                         busy = True
                         task.setdefault("names", ["AgencyMatrix"])
                         live.start(task, f"Pulling Transaction Details for {task['date']} from AgencyMatrix")

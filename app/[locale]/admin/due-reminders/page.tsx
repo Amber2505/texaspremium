@@ -38,6 +38,17 @@ interface Check {
     status?: string;
     cancel_date?: string | null;
   };
+  am_update?: {
+    status: "proposed" | "queued" | "running" | "done" | "failed" | "undone";
+    due_day?: number;
+    matrix_due_day?: number;
+    eff?: string | null;
+    exp?: string | null;
+    error?: string | null;
+    note?: string | null;
+    undo?: boolean;
+    before?: { due_day?: string; eff?: string; exp?: string };
+  };
 }
 
 interface Run {
@@ -268,6 +279,42 @@ export default function DueRemindersPage() {
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't re-check");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // You approved updating AgencyMatrix (or putting the old values back)
+  const amUpdate = async (c: Check, undo = false) => {
+    const a = c.am_update;
+    if (!a) return;
+    const what = undo
+      ? `Put ${c.customer}'s policy back to due day ${a.before?.due_day || "?"}, ${a.before?.eff || "?"} – ${a.before?.exp || "?"} in AgencyMatrix?`
+      : `Update ${c.customer}'s policy ${c.policy} in AgencyMatrix to due day ${a.due_day}` +
+        (a.eff ? `, Eff ${a.eff}` : "") +
+        (a.exp ? `, Exp ${a.exp}` : "") +
+        "?";
+    if (!confirm(what)) return;
+    let by = "";
+    try {
+      by =
+        JSON.parse(localStorage.getItem("admin_session") || "{}").username ||
+        "";
+    } catch {}
+    setBusyId(c._id);
+    setError("");
+    try {
+      const res = await fetch("/api/due-reminders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "am_update", id: c._id, by, undo }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok)
+        throw new Error(data.detail || data.error || "Couldn't queue it");
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Couldn't queue it");
     } finally {
       setBusyId(null);
     }
@@ -558,6 +605,69 @@ export default function DueRemindersPage() {
                           <p className="text-sm text-gray-700 mt-1.5">
                             {c.reason}
                           </p>
+                        )}
+                        {c.am_update && (
+                          <div className="mt-1.5 text-xs bg-blue-50 border border-blue-100 rounded-lg px-3 py-2 flex flex-wrap items-center gap-2">
+                            <span className="text-blue-900">
+                              <b>AgencyMatrix</b> due day{" "}
+                              {c.am_update.matrix_due_day ?? "?"} → carrier{" "}
+                              <b>{c.am_update.due_day}</b>
+                              {c.am_update.eff && ` · Eff ${c.am_update.eff}`}
+                              {c.am_update.exp && ` · Exp ${c.am_update.exp}`}
+                            </span>
+                            {(c.am_update.status === "proposed" ||
+                              c.am_update.status === "failed") && (
+                              <button
+                                onClick={() => amUpdate(c)}
+                                disabled={busyId === c._id}
+                                className="px-2.5 py-1 font-semibold rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+                              >
+                                {c.am_update.status === "failed"
+                                  ? "Try again"
+                                  : "Update Matrix"}
+                              </button>
+                            )}
+                            {(c.am_update.status === "queued" ||
+                              c.am_update.status === "running") && (
+                              <span className="flex items-center gap-1 text-blue-700 font-semibold">
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                {c.am_update.undo
+                                  ? "Putting back…"
+                                  : "Updating Matrix…"}
+                              </span>
+                            )}
+                            {c.am_update.status === "done" && (
+                              <>
+                                <span className="text-green-700 font-semibold">
+                                  ✓ Updated in Matrix
+                                  {c.am_update.note
+                                    ? ` (${c.am_update.note})`
+                                    : ""}
+                                </span>
+                                {c.am_update.before && (
+                                  <button
+                                    onClick={() => amUpdate(c, true)}
+                                    disabled={busyId === c._id}
+                                    title={`Was due day ${c.am_update.before.due_day}, ${c.am_update.before.eff} – ${c.am_update.before.exp}`}
+                                    className="px-2 py-1 rounded-md text-gray-500 hover:bg-white"
+                                  >
+                                    Put back
+                                  </button>
+                                )}
+                              </>
+                            )}
+                            {c.am_update.status === "undone" && (
+                              <span className="text-gray-600">
+                                Put back to the old values
+                              </span>
+                            )}
+                            {c.am_update.status === "failed" &&
+                              c.am_update.error && (
+                                <span className="w-full text-red-600">
+                                  {c.am_update.error}
+                                </span>
+                              )}
+                          </div>
                         )}
                         {c.message && (
                           <p className="text-xs text-gray-500 mt-1.5 bg-gray-50 border border-gray-100 rounded-lg px-3 py-2">
