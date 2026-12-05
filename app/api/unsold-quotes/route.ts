@@ -23,13 +23,20 @@ export async function POST(req: NextRequest) {
         const denied = requireAdmin(req);
   if (denied) return denied;
   if (!KEY) return NextResponse.json({ error: "OFFICE_CAPTURE_KEY not set" }, { status: 500 });
-  const { phone, status, note, by } = await req.json().catch(() => ({}));
+  const { phone, status, note, by, follow_up } = await req.json().catch(() => ({}));
   const digits = String(phone || "").replace(/\D/g, "");
   if (digits.length !== 10) return NextResponse.json({ error: "Bad phone" }, { status: 400 });
 
   const body = new URLSearchParams();
   if (status) body.set("status", String(status));
   if (note) body.set("note", String(note));
+  // Next follow-up date: "YYYY-MM-DD" sets it, "" clears it
+  if (follow_up !== undefined) {
+    const f = follow_up === null ? "" : String(follow_up);
+    if (f && !/^\d{4}-\d{2}-\d{2}$/.test(f))
+      return NextResponse.json({ error: "Bad follow-up date" }, { status: 400 });
+    body.set("follow_up", f || "clear");
+  }
   body.set("by", String(by || ""));
 
   const res = await fetch(`${ASTRAL}/quotes/${digits}/update`, {
