@@ -26,6 +26,7 @@ interface Check {
   phone: string;
   carrier: string;
   agent?: string;
+  kind?: string; // "renewal" for renewal reminders
   status: Status;
   reason?: string;
   carrier_due?: string | null;
@@ -577,7 +578,12 @@ export default function DueRemindersPage() {
                           </span>
                         </p>
                         <p className="text-xs text-gray-500 mt-0.5">
-                          {c.carrier} · {c.policy} · report due {md(c.target)}
+                          {c.kind === "renewal" && (
+                            <b className="text-purple-700">Renewal · </b>
+                          )}
+                          {c.carrier} · {c.policy} ·{" "}
+                          {c.kind === "renewal" ? "expires" : "report due"}{" "}
+                          {md(c.target)}
                           {c.carrier_due && c.carrier_due !== c.target && (
                             <span className="text-amber-700">
                               {" "}

@@ -49,6 +49,12 @@ AM_HOST = "agents.agencymatrix.com"
 # The report pages agents use. The worker opens them on the live screen before pulling.
 AM_DUE_PAGE = "https://agents.agencymatrix.com/#/reports/due_dates"
 AM_TX_PAGE = "https://agents.agencymatrix.com/#/reports/trans_detail"
+AM_RENEW_PAGE = "https://agents.agencymatrix.com/#/reports/renewal_cancel"
+RENEW_URL = "https://agents.agencymatrix.com/rptRenewals2.php?Action=Run"
+RENEW_FIELDS = {"territory": "21889", "division": "23094", "region": "22632", "district": "69830",
+                "office[]": "0", "customerType": "0", "customerSubType": "0", "policyStatus": "RENEWALS",
+                "insuranceType": "Any", "company[]": "0", "policyType": "0", "sdateDateRange": "Date Range",
+                "orderBy": "Office", "saveReportFrequency": "None"}
 HEADERS = {"X-Office-Key": KEY}
 
 
@@ -440,8 +446,14 @@ MARK_JS = r"""() => {
   const otp = asksCode ? (textish.find((i) => /code|otp|token|pin|verif|passcode/.test(hint(i))) ||
     (textish.length === 1 ? textish[0] : null)) : null;
   const label = (b) => (b.innerText || b.value || b.getAttribute("aria-label") || "").trim();
+  const GO_RE = /^(log ?in|sign ?in|submit|continue|next|verify|send( code)?|ok|go)$/i;
+  const goText = (b) => label(b).replace(/[^A-Za-z ]+/g, " ").trim();
   const goBtn = (scope) => [...(scope || document).querySelectorAll("button, input[type=submit], input[type=button], a[role=button], a")]
-    .filter(vis).find((b) => /^(log ?in|sign ?in|submit|continue|next|verify|send( code)?|ok|go)$/i.test(label(b)));
+    .filter(vis).find((b) => GO_RE.test(goText(b))) ||
+    // Some sites draw the button as a plain box (Trexis' SUBMIT): any small clickable-looking thing with that word
+    [...(scope || document).querySelectorAll("[role=button], [onclick], div, span, label")]
+      .filter((b) => vis(b) && (b.innerText || "").trim().length <= 20 && b.querySelectorAll("div, span").length <= 3)
+      .find((b) => GO_RE.test(goText(b)));
   const mark = (el, v) => el && el.setAttribute("data-tp", v);
   mark(pass, "pass"); mark(user, "user"); mark(otp, "otp");
   const anchor = pass || otp || user;
@@ -913,8 +925,20 @@ def fill_extra_fields(fr, cred):
 
 
 def click_or_enter(page, sel, field_sel):
+    """Click the sign-in / submit button; if the page didn't react, press Enter in the box."""
+    url = getattr(page, "url", "")
     if page.locator(sel).count():
         human_click(page.locator(sel).first)
+        if not field_sel:
+            return
+        time.sleep(1.5)
+        try:
+            box = page.locator(field_sel).first
+            if getattr(page, "url", "") == url and box.count() and box.is_visible() and box.input_value():
+                log("[login] the button didn't sign in, pressing Enter")
+                box.press("Enter")
+        except Exception:
+            pass
     elif field_sel and page.locator(field_sel).count():
         page.locator(field_sel).first.press("Enter")
 
@@ -1810,7 +1834,50 @@ def _compact(steps):
             out = [o for o in out if not (o.get("do") == "type" and o.get("target") == st.get("target")
                                           and not o.get("enter"))]
         out.append(st)
+    # A detour that came back to a click taken before (Billing > Summary > Billing): drop the detour
+    i = 0
+    while i < len(out):
+        st = out[i]
+        if st.get("do") == "click" and not st.get("login"):
+            for j in range(len(out) - 1, i, -1):
+                if out[j].get("do") == "click" and out[j].get("target") == st.get("target"):
+                    del out[i:j]
+                    break
+        i += 1
     return out
+
+
+def _ai_trim(steps):
+    """The AI looks over the steps before they're saved and drops the ones that weren't
+    needed. If the shorter list stops working, the next policy's run learns it again."""
+    key = os.getenv("OPENAI_API_KEY")
+    if not key or len(steps) <= 3:
+        return steps
+    lines = "\n".join(f"{n}. {_step_words(st)}" for n, st in enumerate(steps, 1))
+    try:
+        r = requests.post("https://api.openai.com/v1/chat/completions",
+                          headers={"Authorization": f"Bearer {key}"}, timeout=60,
+                          json={"model": os.getenv("DUE_AGENT_MODEL", "gpt-4.1-mini"), "temperature": 0,
+                                "response_format": {"type": "json_object"},
+                                "messages": [{"role": "user", "content": (
+                                    "These are the steps taken on an insurance agent website, after signing in, to "
+                                    "open one policy and reach the page with its due date. Remove the steps that "
+                                    "weren't needed: detours, wrong clicks, repeated searches, tabs opened and left. "
+                                    "Keep the order. Always keep typing the policy number, running the search, "
+                                    "opening the policy result, and the last click that showed the billing. "
+                                    'Answer JSON only: {"keep":[step numbers]}\n\n' + lines)}]})
+        r.raise_for_status()
+        keep = json.loads(r.json()["choices"][0]["message"]["content"]).get("keep") or []
+        keep = sorted({int(k) for k in keep if 1 <= int(k) <= len(steps)})
+    except Exception as e:
+        log(f"[learn] couldn't trim the steps: {str(e)[:80]}")
+        return steps
+    must = {n for n, st in enumerate(steps, 1)
+            if st.get("text") == "{policy}" or (st.get("target") or {}).get("text") == "{policy}"}
+    keep = sorted(set(keep) | must | {len(steps)})
+    if len(keep) < len(steps):
+        log(f"[learn] trimmed the saved steps from {len(steps)} to {len(keep)}")
+    return [steps[n - 1] for n in keep]
 
 
 def _reset_learning():
@@ -2221,6 +2288,39 @@ def _remember_portal(names, url):
             json.dump(data, f, indent=1)
 
 
+def _read_until_clear(ctx, pg, task):
+    """Read the policy page and have astral check it can find what it needs (due date,
+    amount, autopay). If it can't, ask you to show it (go to the right tab, Mark the due
+    date and amount, or type a tip) instead of giving up. Only Skip moves on."""
+    policy = task.get("policy") or ""
+    out = read_page(pg)
+    for _ in range(int(os.getenv("DUE_READ_HELP_ROUNDS", "5"))):
+        try:
+            peek = api("/reminders/peek", {"id": task.get("id", ""), "text": out.get("text", ""),
+                                           "title": out.get("title", ""),
+                                           "hints": site_hints(out.get("finalUrl") or "")}, tries=2)
+        except Exception as e:
+            log(f"[read] couldn't check the page with astral: {str(e)[:100]}")
+            return out, pg
+        if peek.get("facts"):
+            out["facts"] = peek["facts"]  # astral uses this read, no second AI call
+        problem = peek.get("problem")
+        if not problem:
+            return out, pg
+        log(f"[read] {policy}: {problem}. Asking for help")
+        res, pg, _ = ask_for_help(
+            ctx, pg, task,
+            f"{problem} (policy {policy}). Show me: open the tab where it is, use Mark to circle the due date "
+            "and the amount (or type a tip), then press Done. Press Skip only if it can't be found.")
+        if res == "skip":
+            return {**out, "facts": None, "error": "SKIPPED_BY_YOU"}, pg
+        if res not in ("done", "resume"):
+            return out, pg
+        out = read_page(pg)  # again, now with your marks and tips
+        out.pop("facts", None)
+    return out, pg
+
+
 def run_agent(ctx, page, task, recipe_key="agent"):
     policy, names = task["policy"], task.get("names") or []
     carrier = names[0] if names else "this carrier"
@@ -2238,7 +2338,7 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         first_goto = next((s["url"] for s in hsteps if s["do"] == "goto"), page2.url)
         _remember_portal(names, first_goto)
         if res == "done":
-            out = read_page(page2)
+            out, page2 = _read_until_clear(ctx, page2, task)
             if page2 is not page:
                 page2.close()
             return out
@@ -2274,7 +2374,7 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 cur = _do_step(ctx, cur, step, policy)
             if _on_policy_page(cur, policy):
                 log(f"[agent] {site}: saved steps worked")
-                out = read_page(cur)
+                out, cur = _read_until_clear(ctx, cur, task)
                 if cur is not page:
                     cur.close()
                 return out
@@ -2498,7 +2598,8 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         # as a placeholder, when they work for any policy (they use the policy number, or
         # they start from a policy page, like clicking the Billing tab)
         steps = _compact(steps)
-        replay_steps = [st for st in steps if not st.get("login")]
+        replay_steps = _ai_trim([st for st in steps if not st.get("login")])
+        steps = [st for st in steps if st.get("login")] + replay_steps
         uses_policy = any(st.get("text") == "{policy}" or (st.get("target") or {}).get("text") == "{policy}"
                           for st in replay_steps)
         replay = bool(replay_steps) and (uses_policy or recipe_key == "agent_after_lookup")
@@ -2512,7 +2613,7 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                      replay=replay and recipe_key != "_resumed", key=recipe_key)
     live.say(f"Reading policy {policy}'s billing", cur)
     open_billing_tab(cur)
-    out = read_page(cur)
+    out, cur = _read_until_clear(ctx, cur, task)
     if cur is not page:
         cur.close()
     return out
@@ -2545,6 +2646,31 @@ def parse_due_report(html):
                      "phone1": c[6], "phone2": c[7], "office": c[8], "company": c[9], "companyLegal": c[10],
                      "lineType": c[11], "agent": c[12], "policy": c[13], "effDate": c[14], "expDate": c[15],
                      "dueDay": c[16], "address": detail[2] if len(detail) > 2 else ""})
+    return rows
+
+
+def parse_renewal_report(html):
+    """Renewal Cancellation List rows, by the column names in its header row."""
+    tr = re.compile(r"<tr[^>]*>([\s\S]*?)</tr>", re.I)
+    cell = re.compile(r"<t[dh][^>]*>([\s\S]*?)</t[dh]>", re.I)
+    head, rows = None, []
+    for m in tr.finditer(html):
+        cells = [cell_text(x) for x in cell.findall(m.group(1))]
+        if head is None:
+            if "CustID" in cells and any(c.replace(" ", "") == "PolicyNumber" for c in cells):
+                head = [c.replace(" ", "").lower() for c in cells]
+            continue
+        if len(cells) != len(head):
+            continue
+        r = dict(zip(head, cells))
+        if not r.get("policynumber") or not re.search(r"\d", r.get("custid", "")):
+            continue
+        rows.append({"custId": r.get("custid"), "customer": r.get("customer"), "customerType": r.get("customertype"),
+                     "businessName": r.get("businessname"), "phone1": r.get("phone1"), "phone2": r.get("phone2"),
+                     "office": r.get("office"), "company": r.get("company"), "companyLegal": r.get("companylegalname"),
+                     "lineType": r.get("policytype"), "agent": r.get("policyagentofrecord"),
+                     "policy": r.get("policynumber"), "effDate": r.get("effdate"), "expDate": r.get("expdate"),
+                     "matrixStatus": r.get("status")})
     return rows
 
 
@@ -2858,7 +2984,25 @@ def run_report(ctx, page, task):
             rows = parse_due_report(html)
             log(f"[report] {q['target']}: {len(rows)} policies")
             by_target.setdefault(q["target"], []).extend(rows)
-        return "ok", by_target, page
+        # Renewals: the Renewal Cancellation List for policies expiring in 10 days
+        renewals = {}
+        if task.get("renewals"):
+            page, err = _am_report_page(ctx, page, task, AM_RENEW_PAGE, "Renewal Cancellation List")
+            for q in task["renewals"] if not err else []:
+                day = q["query"]
+                live.say(f"Pulling the renewal list for {q['target']}", page)
+                args = ({"sdate": day, "edate": day}, RENEW_URL, RENEW_FIELDS,
+                        lambda h, d=day: "Renewal Cancellation List" in h and d in h)
+                html, page, why = am_run(ctx, page, task, AM_RENEW_PAGE, "Renewal Cancellation List", *args)
+                if html is None:
+                    log(f"[report] renewals {q['target']}: {why}")  # the due-date texts still go out
+                    continue
+                rows = parse_renewal_report(html)
+                log(f"[report] renewals {q['target']}: {len(rows)} policies")
+                renewals.setdefault(q["target"], []).extend(rows)
+            if err:
+                log(f"[report] renewal list didn't open: {err}")
+        return "ok", (by_target, renewals), page
 
     try:
         status, val, page = _am_guarded(ctx, page, task, "due-date report", work)
@@ -2868,7 +3012,9 @@ def run_report(ctx, page, task):
         return fail(f"AgencyMatrix is down: {e}")
     if status == "fail":
         return fail(val)
-    results = [{"target": t, "rows": rows} for t, rows in val.items()]
+    due_rows, renew_rows = val
+    results = ([{"target": t, "rows": rows} for t, rows in due_rows.items()] +
+               [{"target": t, "rows": rows, "kind": "renewal"} for t, rows in renew_rows.items()])
     live.say(f"Sending {sum(len(r['rows']) for r in results)} due policies to the list", page)
     out = api("/reminders/report", {"computer": NAME, "runId": task["runId"], "ok": True, "results": results})
     log(f"[report] sent {sum(len(r['rows']) for r in results)} rows -> {out}")
@@ -3218,13 +3364,15 @@ def take_over(ctx, task, question=None):
     if steps:
         steps = _compact(steps)
         site = site_domain(urlparse(steps[0].get("url") or page.url).hostname or "")
-        replay_steps = [st for st in steps if not st.get("login")]
+        replay_steps = _ai_trim([st for st in steps if not st.get("login")])
+        steps = [st for st in steps if st.get("login")] + replay_steps
         replay = task.get("mode") == "agent" and any(
             st.get("text") == "{policy}" or (st.get("target") or {}).get("text") == "{policy}" for st in replay_steps)
         if replay:
             save_recipe(site, "agent", replay_steps)
         _save_lesson(site, policy, steps, "person", True, replay=replay, key="agent")
-    return read_page(page)
+    out, page = _read_until_clear(ctx, page, {**task, "policy": policy})
+    return out
 
 
 def main():
