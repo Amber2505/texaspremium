@@ -2062,6 +2062,88 @@ def ask_for_help(ctx, page, task, question, forced=False):
         live.say("Back to work", None)
 
 
+def _follow_tip(ctx, page, task, tip, steps, hid):
+    """You typed a tip on the help screen: the AI does it right now, on this page, while you
+    watch (up to 8 actions), and remembers it for this site. What it does is saved like your
+    own clicks, so next time it's part of the way."""
+    policy, names = task.get("policy") or "", task.get("names") or []
+    history = [f"(the person helping you just said: {tip!r}. Do exactly that now, on this page)"]
+    rules = (f"THE PERSON HELPING YOU JUST SAID: {tip}\nDo exactly that now, one action at a time. When it's "
+             "done (or the page shows the policy's billing), answer done.\n" + (site_hints(page.url) or ""))
+
+    def show(note):
+        try:
+            api("/reminders/help/frame", {"id": hid, "url": page.url, "title": f"AI: {note}"[:200],
+                                          "screenshot": _shot(page)}, tries=1, timeout=15)
+        except Exception:
+            pass
+
+    for n in range(8):
+        show(f"following your tip ({n + 1}): {tip}")
+        try:
+            obs = _observe(page)
+            obs["due"] = _due_lines(_page_text(page))
+            act = ai_next_action(policy, names, obs, history, rules, _ai_shot(page))
+        except Exception as e:
+            log(f"[tip] AI couldn't read the page: {str(e)[:100]}")
+            break
+        kind = act.get("action")
+        log(f"[tip] {tip!r} -> {json.dumps(act)[:160]}")
+        by_i = {e["i"]: e for e in obs["elements"]}
+        try:
+            if kind in ("done", "fail", "login", None):
+                break
+            if kind == "wait":
+                settle(page, 3000)
+                history.append("wait")
+            elif kind == "scroll":
+                _human_scroll(page, -1 if act.get("dir") == "up" else 1)
+                history.append(f"scroll {act.get('dir') or 'down'}")
+            elif kind == "back":
+                page.go_back(wait_until="domcontentloaded", timeout=30000)
+                steps.append({"do": "back"})
+                history.append("back")
+                settle(page, 2500)
+            elif kind in ("click", "type", "select"):
+                el = by_i.get(act.get("i"))
+                if not el or (kind == "type" and el.get("type") == "password"):
+                    history.append(f"(can't use element {act.get('i')})")
+                    continue
+                step = {"do": kind, "target": _desc(el)}
+                loc = _tpi(page, el["i"])
+                before = len(ctx.pages)
+                if kind == "click":
+                    if _norm_js(policy) and _norm_js(policy) in _norm_js(el["text"]):
+                        step["target"] = {**step["target"], "id": "", "text": "{policy}"}
+                    human_click(loc)
+                elif kind == "type":
+                    text = str(act.get("text") or "")
+                    step.update(text="{policy}" if _norm_js(text) == _norm_js(policy) else text,
+                                enter=bool(act.get("enter")))
+                    human_type(loc, text)
+                    if act.get("enter"):
+                        loc.press("Enter")
+                else:
+                    opt = str(act.get("option") or "")
+                    if el.get("options") is None or opt not in el["options"]:
+                        history.append(f"(pick one of the dropdown's options, not {opt!r})")
+                        continue
+                    step["option"] = opt
+                    loc.select_option(label=opt)
+                steps.append(step)
+                history.append(f"{kind} [{el['i']}] {el['text'] or el['placeholder'] or el['name']!r}")
+                settle(page, 3000)
+                if len(ctx.pages) > before:
+                    page = ctx.pages[-1]
+                    settle(page, 3000)
+            else:
+                break
+        except Exception as e:
+            history.append(f"  -> failed: {str(e)[:80]}")
+    show(f"did your tip: {tip}. Press Done if the due date shows, or type another tip")
+    return page
+
+
 def _help_loop(ctx, page, task, question, forced):
     global _help_snooze_until
     hid = task["id"]
@@ -2162,9 +2244,12 @@ def _help_loop(ctx, page, task, question, forced):
                     page.go_back(wait_until="domcontentloaded", timeout=30000)
                     steps.append({"do": "back"})
                     settle(page)
-                elif t == "hint":  # a tip typed on the admin page: remembered for this site
-                    add_hint(page.url, str(a.get("text") or "").strip())
-                    hints_given.append(str(a.get("text") or "").strip())
+                elif t == "hint":  # a tip typed on the admin page: remembered, and done right now
+                    tip = str(a.get("text") or "").strip()
+                    add_hint(page.url, tip)
+                    hints_given.append(tip)
+                    page = _follow_tip(ctx, page, task, tip, steps, hid)
+                    last_frame = 0
                 elif t == "mark":  # you drew around something: remember what's in that spot
                     box = [float(a["x"]), float(a["y"]), float(a.get("x2") or a["x"]), float(a.get("y2") or a["y"])]
                     box = [min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3])]
