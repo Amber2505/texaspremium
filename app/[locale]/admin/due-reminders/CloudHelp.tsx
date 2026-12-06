@@ -36,9 +36,11 @@ interface HelpReq {
   pending: number;
   updated_at: string;
   select?: { x: number; y: number; label: string; options: string[] } | null;
+  computer?: string;
 }
 
 interface LiveState {
+  computer: string;
   online: boolean;
   busy: boolean;
   taskId: string;
@@ -69,9 +71,16 @@ const SPECIAL = new Set([
   "PageDown",
 ]);
 
-export default function CloudHelp() {
-  const [reqs, setReqs] = useState<HelpReq[]>([]);
-  const [live, setLive] = useState<LiveState | null>(null);
+// One cloud screen (Cloud, Cloud-2, Cloud-3...): watch it, Take control, help it
+function Screen({
+  live,
+  reqs,
+  load,
+}: {
+  live: LiveState | null;
+  reqs: HelpReq[];
+  load: () => void;
+}) {
   const [handing, setHanding] = useState<"" | "take" | "stop">("");
   const [error, setError] = useState("");
   const [menu, setMenu] = useState(false);
@@ -104,32 +113,6 @@ export default function CloudHelp() {
   const wheelTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const req = reqs[0];
-  const active = !!req || !!live?.busy;
-
-  const load = useCallback(async () => {
-    try {
-      const d = await fetch("/api/due-reminders?live=1", {
-        cache: "no-store",
-      }).then((r) => r.json());
-      setReqs(d.help || []);
-      setLive(d.live || null);
-    } catch {}
-  }, []);
-
-  // Fast refresh while it's working or you're in control, slow when idle
-  useEffect(() => {
-    let stop = false;
-    let t: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      await load();
-      if (!stop) t = setTimeout(loop, active ? 700 : 3000);
-    };
-    loop();
-    return () => {
-      stop = true;
-      clearTimeout(t);
-    };
-  }, [load, active]);
 
   // Clear "Handing over…" once the browser reacts (help opens or the task ends)
   useEffect(() => {
@@ -148,7 +131,11 @@ export default function CloudHelp() {
       const res = await fetch("/api/due-reminders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "live", control: c }),
+        body: JSON.stringify({
+          action: "live",
+          control: c,
+          computer: live?.computer || "",
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok)
@@ -351,7 +338,7 @@ export default function CloudHelp() {
             }`}
           />
           <span className="text-gray-700">
-            Cloud browser{" "}
+            <b>{live.computer}</b>{" "}
             {!live.online
               ? "is offline (check the due-worker on Railway)"
               : live.paused
@@ -382,6 +369,9 @@ export default function CloudHelp() {
           <Monitor className="w-5 h-5 text-slate-600 flex-shrink-0" />
           <div className="min-w-0 flex-1">
             <p className="font-semibold text-gray-900 text-sm">
+              <span className="text-[11px] font-bold text-slate-500 mr-1.5">
+                {live.computer}
+              </span>
               {live.carrier || "Checking a policy"}
               {live.policy ? ` · ${live.policy}` : ""}
               {live.customer ? ` · ${live.customer}` : ""}
@@ -450,6 +440,9 @@ export default function CloudHelp() {
         <Hand className="w-5 h-5 text-amber-600 flex-shrink-0" />
         <div className="min-w-0 flex-1">
           <p className="font-semibold text-gray-900 text-sm">
+            <span className="text-[11px] font-bold text-amber-700 mr-1.5">
+              {req.computer || live?.computer}
+            </span>
             {tookControl ? "You're in control" : "Needs your help"}:{" "}
             {req.carrier || "carrier"} · {req.policy}
             {req.customer ? ` · ${req.customer}` : ""}
@@ -713,6 +706,67 @@ export default function CloudHelp() {
         </div>
       )}
       {error && <p className="text-sm text-red-600 mt-2">{error}</p>}
+    </div>
+  );
+}
+
+// Every cloud screen, side by side. A screen you're helping or controlling gets the full width.
+export default function CloudHelp() {
+  const [screens, setScreens] = useState<LiveState[]>([]);
+  const [help, setHelp] = useState<HelpReq[]>([]);
+
+  const load = useCallback(async () => {
+    try {
+      const d = await fetch("/api/due-reminders?live=1", {
+        cache: "no-store",
+      }).then((r) => r.json());
+      setScreens(d.screens || []);
+      setHelp(d.help || []);
+    } catch {}
+  }, []);
+
+  const active = help.length > 0 || screens.some((s) => s.busy);
+  // Fast refresh while they're working or you're in control, slow when idle
+  useEffect(() => {
+    let stop = false;
+    let t: ReturnType<typeof setTimeout>;
+    const loop = async () => {
+      await load();
+      if (!stop) t = setTimeout(loop, active ? 700 : 3000);
+    };
+    loop();
+    return () => {
+      stop = true;
+      clearTimeout(t);
+    };
+  }, [load, active]);
+
+  if (!screens.length && !help.length) return null;
+  const names = screens.map((s) => s.computer);
+  const reqsFor = (name: string, i: number) =>
+    help.filter(
+      (h) =>
+        (h.computer || "Cloud") === name ||
+        // a request from a screen that isn't listed: show it on the first one
+        (i === 0 && !names.includes(h.computer || "Cloud")),
+    );
+  const list = screens.length
+    ? screens
+    : [{ computer: help[0].computer || "Cloud" } as LiveState];
+  return (
+    <div className="grid gap-3 lg:grid-cols-2 mb-4">
+      {list.map((s, i) => {
+        const reqs = reqsFor(s.computer, i);
+        const wide = reqs.length > 0 || list.length === 1;
+        return (
+          <div
+            key={s.computer}
+            className={`[&>div]:mb-0 ${wide ? "lg:col-span-2" : ""}`}
+          >
+            <Screen live={screens.length ? s : null} reqs={reqs} load={load} />
+          </div>
+        );
+      })}
     </div>
   );
 }

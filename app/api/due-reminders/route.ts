@@ -21,7 +21,7 @@ export async function GET(req: NextRequest) {
       cache: "no-store" as const,
     };
     const [live, help] = await Promise.all([
-      fetch(`${ASTRAL}/reminders/live?watch=1`, opts)
+      fetch(`${ASTRAL}/reminders/live?watch=1&all=1`, opts)
         .then((r) => (r.ok ? r.json() : null))
         .catch(() => null),
       fetch(`${ASTRAL}/reminders/help`, opts)
@@ -29,7 +29,7 @@ export async function GET(req: NextRequest) {
         .catch(() => ({})),
     ]);
     return NextResponse.json({
-      live,
+      screens: (live as { screens?: unknown[] } | null)?.screens || [],
       help: (help as { help?: unknown[] }).help || [],
     });
   }
@@ -73,7 +73,7 @@ export async function POST(req: NextRequest) {
       { error: "OFFICE_CAPTURE_KEY not set" },
       { status: 500 },
     );
-  const { id, action, by, host, code, act, control, date, undo } = await req
+  const { id, action, by, host, code, act, control, date, undo, computer } = await req
     .json()
     .catch(() => ({}));
 
@@ -96,7 +96,7 @@ export async function POST(req: NextRequest) {
     const res = await fetch(`${ASTRAL}/reminders/live/control`, {
       method: "POST",
       headers: { "X-Office-Key": KEY, "Content-Type": "application/json" },
-      body: JSON.stringify({ control }),
+      body: JSON.stringify({ control, computer: String(computer || "") }),
     });
     const data = await res.json().catch(() => ({}));
     return NextResponse.json(data, { status: res.status });

@@ -1039,8 +1039,15 @@ def open_billing_tab(page):
 
 # ---------------- Tips you give the AI (per site, remembered) ----------------
 def _user_hints(url):
+    """Your tips and marks for this site: shared ones from astral (any screen) plus this disk's."""
     site = site_domain(urlparse(url or "").hostname or "")
-    return (recipes().get("_hints") or {}).get(site) or []
+    if not site:
+        return []
+    out = list((_lessons(site) or {}).get("hints") or [])
+    for h in (recipes().get("_hints") or {}).get(site) or []:
+        if not any(o.get("note") == h.get("note") and o.get("near") == h.get("near") for o in out):
+            out.append(h)
+    return out[-8:]
 
 
 def site_hints(url, *more_urls):
@@ -1075,6 +1082,12 @@ def add_hint(url, note, near=""):
     os.makedirs(DATA, exist_ok=True)
     with open(RECIPES, "w") as f:
         json.dump(data, f, indent=1)
+    try:  # shared with the other screens
+        api("/reminders/hint", {"site": site, "note": (note or "The information you need is here")[:200],
+                                "near": (near or "")[:300]}, tries=2)
+        _lesson_cache.pop(site, None)
+    except Exception as e:
+        log(f"[hint] couldn't share the tip with astral: {str(e)[:80]}")
     log(f"[hint] {site}: {note!r}" + (f" near {near[:60]!r}" if near else ""))
 
 
@@ -2186,7 +2199,7 @@ _lesson_cache = {}
 
 def _lessons(site):
     hit = _lesson_cache.get(site)
-    if hit and time.time() - hit[0] < 300:
+    if hit and time.time() - hit[0] < 120:  # other screens learn too: refresh every 2 minutes
         return hit[1]
     try:
         out = api("/reminders/lessons", {"site": site}, tries=2)
@@ -2385,6 +2398,11 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         except Exception as e:
             saved_failed = True
             log(f"[agent] {site}: saved steps failed ({e}), asking AI")
+        try:  # every screen stops using that way; the AI's new way replaces it
+            api("/reminders/lesson/bad", {"site": site, "key": recipe_key}, tries=2)
+            _lesson_cache.pop(site, None)
+        except Exception:
+            pass
         page.goto(home, wait_until="domcontentloaded", timeout=45000)
         settle(page)
 
