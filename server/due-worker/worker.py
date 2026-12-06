@@ -2468,6 +2468,11 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                 if problem:
                     history.append(f"  -> {problem}")
                 continue
+            if kind == "fail" and _policy_in(policy, _page_text(cur)) and \
+                    re.search(r"cancel|expired|inactive|lapsed|non-?renew|terminated", act.get("reason") or "", re.I):
+                # The policy is open and it's cancelled/expired: that's the answer, astral skips it
+                log(f"[agent] {site}: policy is open, {act.get('reason')}")
+                break
             if kind == "fail" and gave_up < 2:
                 gave_up += 1
                 history.append(f"(don't give up yet: {act.get('reason') or ''}. Try another way: the search box, "
