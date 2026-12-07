@@ -60,23 +60,38 @@ interface Run {
   error?: string | null;
 }
 
+// Cancelled / expired on the carrier site (never texted)
+const isCancelled = (c: Check) =>
+  c.facts?.status === "cancelled" ||
+  c.facts?.status === "expired" ||
+  /\b(cancel+ed|expired)\b/i.test(c.reason || "");
+const isRenewal = (c: Check) => c.kind === "renewal";
+
+// Renewals have their own tab; cancelled policies have their own tab
 const TABS: { key: string; label: string; match: (c: Check) => boolean }[] = [
   { key: "review", label: "Needs review", match: (c) => c.status === "review" },
   {
     key: "sent",
     label: "Texted",
-    match: (c) => c.status === "sent" || c.status === "would_send",
+    match: (c) =>
+      !isRenewal(c) && (c.status === "sent" || c.status === "would_send"),
   },
-  { key: "skipped", label: "Skipped", match: (c) => c.status === "skipped" },
+  {
+    key: "skipped",
+    label: "Skipped",
+    match: (c) => !isRenewal(c) && c.status === "skipped" && !isCancelled(c),
+  },
   {
     key: "cancel",
     label: "Pending cancel",
     match: (c) => c.facts?.status === "pending_cancel",
   },
+  { key: "cancelled", label: "Cancelled", match: isCancelled },
+  { key: "renewal", label: "Renewal", match: isRenewal },
   {
     key: "pending",
     label: "Not checked yet",
-    match: (c) => c.status === "pending",
+    match: (c) => !isRenewal(c) && c.status === "pending",
   },
 ];
 

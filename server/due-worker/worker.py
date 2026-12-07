@@ -552,7 +552,10 @@ MFA_JS = r"""() => {
   // 3) a code box, but the code went to a phone: switch to email
   const toPhone = /(sent|texted|text message|sms|call(ed|ing)?)[^.]{0,80}(phone|number|ending|mobile|\*{2,}|x{3,}|\d{4}\b)/i.test(text) ||
                   /phone (number )?ending|authenticator app/i.test(text);
-  const other = cands.find((e) => vis(e) && /e-?mail (me )?instead|use (your |my )?e-?mail|send (it |the code )?to (my |your )?e-?mail|try another (way|method)|use (a )?different (method|option|way)|other (options|ways|methods)|choose another|another way|more options|didn'?t (get|receive)/i.test(label(e).slice(0, 80)));
+  // Progressive asks for an authenticator code first: any link to email, or to another method
+  const other = cands.find((e) => { const l = label(e).slice(0, 100);
+    return vis(e) && !notIt.test(l) && !(e.tagName === "A" && /^mailto:/i.test(e.getAttribute("href") || "")) &&
+      /e-?mail|(different|another|other|alternate)\b[\w\s]{0,25}\b(method|way|option)s?|try another|more options|didn'?t (get|receive)|can'?t (access|use)|lost (my |your )?(device|phone)/i.test(l); });
   if (toPhone && other) {
     other.setAttribute("data-tpm", "other");
     return { kind: "switch", how: label(other).slice(0, 60) };
@@ -1017,8 +1020,10 @@ try:
 except Exception:
     pass
 # Built-in tips for the billing reader (yours from the admin page are added to these)
-SITE_TIPS = {"falconinsgroup.com": "Open the Billing tab and scroll down: the amount due, next due date "
-                                   "and last payment are listed there."}
+SITE_TIPS = {"falconinsgroup.com": "Open the Payments tab. Under 'Installment Payments' the FIRST row is the next "
+                                   "due date and its amount. If the last row of 'Policy Payments' shows a Balance "
+                                   "above 0, that amount is owed now (with a pending cancellation it must be paid "
+                                   "by the cancel date shown at the top)."}
 
 CLICK_TAB_JS = r"""(names) => {
   const vis = (el) => el && el.offsetParent !== null && el.getBoundingClientRect().width > 0;
