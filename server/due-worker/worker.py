@@ -1711,7 +1711,17 @@ def _policy_in(policy, text):
     """The policy number is on the page, with or without its ending (AIM25351304 vs AIM25351304-00)."""
     t, p = _norm_js(text), _norm_js(policy)
     base = _norm_js(re.sub(r"[-\s]\d{2,4}\s*$", "", (policy or "").strip()))
-    return bool(p) and (p in t or (len(base) >= 6 and base in t))
+    if bool(p) and (p in t or (len(base) >= 6 and base in t)):
+        return True
+    # Some carriers add a digit at the front of the number (United: TXY-1034163 -> TXY-11034163).
+    # astral then checks the customer's name, so a different customer's policy still gets caught.
+    m = re.fullmatch(r"([A-Z]*)(\d{6,})", p) or re.fullmatch(r"([A-Z]*)(\d{6,})", base)
+    if m:
+        pre, dig = m.groups()
+        for extra in re.findall(rf"{pre}(\d{{1,2}}){dig}", t):
+            if extra:
+                return True
+    return False
 
 
 def _page_text(page):
