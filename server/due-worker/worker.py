@@ -703,7 +703,7 @@ def open_site(page, url):
     """page.goto that turns 'site down' into SiteDown instead of a review card."""
     site = site_domain(urlparse(url).hostname or "")
     try:
-        resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        resp = page.goto(url, wait_until="commit", timeout=45000)  # the rest loads in settle(), Take control stays live
     except Exception as e:
         msg = str(e).split("\n")[0]
         if "net::ERR" in msg or "Timeout" in msg:
@@ -821,11 +821,20 @@ def pick_texas(page):
         log(f"[texas] picked Texas in: {', '.join(picked)}")
 
 
+def _wait_loaded(page, secs=30):
+    """Wait for the page to load in 1-second slices, so Take control / Stop answer right away
+    even on a slow carrier site (one 30-second wait used to hold your button that long)."""
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=1000)
+            return
+        except Exception:
+            live.tick(page)
+
+
 def settle(page, ms=4000):
-    try:
-        page.wait_for_load_state("domcontentloaded", timeout=30000)
-    except Exception:
-        pass
+    _wait_loaded(page)
     # Stop waiting as soon as the page has gone quiet (most pages: well under a second)
     end = time.time() + ms / 1000
     try:
@@ -3568,7 +3577,7 @@ def main():
                         try:
                             if task.get("mode") == "agent":
                                 result = run_agent(ctx, page, task)
-                            elif os.getenv("DUE_AI_ONLY", "0") == "1":
+                            elif os.getenv("DUE_AI_ONLY", "1") == "1":
                                 # Ignore the old saved lookups: the AI (and you) learn every site fresh
                                 pol = task.get("policy") or (task.get("search") or {}).get("policy") or ""
                                 result = run_agent(ctx, page, {**task, "policy": pol, "mode": "agent",
