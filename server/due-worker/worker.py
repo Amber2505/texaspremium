@@ -2415,7 +2415,8 @@ def _read_until_clear(ctx, pg, task):
     amount, autopay). If it can't, ask you to show it (go to the right tab, Mark the due
     date and amount, or type a tip) instead of giving up. Only Skip moves on."""
     policy = task.get("policy") or ""
-    out = read_page(pg)
+    pg = _after_open(ctx, pg, policy)
+    out, shown = read_page(pg), []
     for _ in range(int(os.getenv("DUE_READ_HELP_ROUNDS", "5"))):
         try:
             peek = api("/reminders/peek", {"id": task.get("id", ""), "text": out.get("text", ""),
@@ -2428,9 +2429,10 @@ def _read_until_clear(ctx, pg, task):
             out["facts"] = peek["facts"]  # astral uses this read, no second AI call
         problem = peek.get("problem")
         if not problem:
+            _learn_after_open(pg, policy, shown)
             return out, pg
         log(f"[read] {policy}: {problem}. Asking for help")
-        res, pg, _ = ask_for_help(
+        res, pg, hsteps = ask_for_help(
             ctx, pg, task,
             f"{problem} (policy {policy}). Show me: open the tab where it is, use Mark to circle the due date "
             "and the amount (or type a tip), then press Done. Press Skip only if it can't be found.")
@@ -2438,9 +2440,39 @@ def _read_until_clear(ctx, pg, task):
             return {**out, "facts": None, "error": "SKIPPED_BY_YOU"}, pg
         if res not in ("done", "resume"):
             return out, pg
+        shown += [st for st in hsteps if not st.get("login")]
         out = read_page(pg)  # again, now with your marks and tips
         out.pop("facts", None)
     return out, pg
+
+
+def _learn_after_open(pg, policy, shown):
+    """You showed where the due date is (a tab, a link) once the policy was open: every screen
+    does those clicks on its own next time, right after opening a policy on this site."""
+    if not shown:
+        return
+    site = site_domain(urlparse(pg.url).hostname or "")
+    steps = _compact(shown)
+    save_recipe(site, "after_open", steps)
+    _save_lesson(site, policy, steps, "person", True, replay=True, key="after_open")
+    _lesson_cache.pop(site, None)
+    log(f"[learn] {site}: remembered your {len(steps)} step(s) to reach the due date once a policy is open")
+
+
+def _after_open(ctx, pg, policy):
+    """Clicks you showed before for this site (e.g. the Payments tab), done before reading."""
+    site = site_domain(urlparse(pg.url).hostname or "")
+    steps = _saved_steps(site, "after_open") if site else None
+    if not steps:
+        return pg
+    live.say(f"Doing the {len(steps)} step(s) you showed me for {site}", pg)
+    for st in steps:
+        try:
+            pg = _do_step(ctx, pg, st, policy)
+        except Exception as e:
+            log(f"[learn] {site}: a remembered step didn't work ({str(e)[:80]}), reading the page as it is")
+            break
+    return pg
 
 
 def run_agent(ctx, page, task, recipe_key="agent"):
