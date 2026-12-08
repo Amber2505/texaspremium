@@ -10,6 +10,7 @@ import {
   rowsToReceipts,
   type RawRow,
 } from "@/lib/accountingReceipts";
+import { saveRawRows, syncDaysToSheet } from "@/lib/accountingSheet";
 
 export const dynamic = "force-dynamic";
 
@@ -68,12 +69,15 @@ export async function POST(req: NextRequest) {
       )
     ).insertedCount;
   }
+  // Each CSV line as-is, then that month's tab in the Google Sheet
+  if (receipts.length) await saveRawRows(db, rows as Record<string, string>[], [dateKey!]);
+  const sheet = await syncDaysToSheet(db, [dateKey!]);
   await pulls.updateOne(
     { _id: dateKey! },
     { $set: { at: new Date(), inserted, deleted, rows: rows.length } },
     { upsert: true },
   );
-  return NextResponse.json({ inserted, deleted, rows: rows.length });
+  return NextResponse.json({ inserted, deleted, rows: rows.length, sheet });
 }
 
 export async function GET(req: NextRequest) {

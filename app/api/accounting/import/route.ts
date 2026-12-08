@@ -2,10 +2,11 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { NextResponse } from "next/server";
 import clientPromise from "@/lib/mongodb";
+import { saveRawRows, syncDaysToSheet } from "@/lib/accountingSheet";
 
 export async function POST(request: Request) {
   try {
-    const { receipts } = await request.json();
+    const { receipts, rows } = await request.json();
     if (!receipts?.length) {
       return NextResponse.json(
         { error: "No receipts provided" },
@@ -39,10 +40,16 @@ export async function POST(request: Request) {
       inserted = insertResult.insertedCount;
     }
 
+    // Each CSV line as-is (the upload's own days only), then those months' tabs in the Google Sheet
+    if (Array.isArray(rows) && rows.length)
+      await saveRawRows(db, rows, uploadedDateKeys as string[]);
+    const sheet = await syncDaysToSheet(db, uploadedDateKeys as string[]);
+
     return NextResponse.json({
       inserted,
       deleted,
       total: receipts.length,
+      sheet,
     });
   } catch (error) {
     console.error("Accounting import error:", error);

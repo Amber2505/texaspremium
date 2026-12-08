@@ -3287,18 +3287,20 @@ export default function AccountingPage() {
       setImportResult("");
       const reader = new FileReader();
       reader.onload = async (e) => {
-        const receipts = processCSVToReceipts(
-          parseCSV(e.target?.result as string),
-        );
+        const rawRows = parseCSV(e.target?.result as string);
+        const receipts = processCSVToReceipts(rawRows);
         try {
           const res = await fetch("/api/accounting/import", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ receipts }),
+            body: JSON.stringify({ receipts, rows: rawRows }),
           });
           const data = await res.json();
           setImportResult(
-            `✓ ${data.inserted} imported, ${data.deleted} replaced`,
+            `✓ ${data.inserted} imported, ${data.deleted} replaced` +
+              (Object.values(data.sheet || {}).some((s: any) => s?.ok)
+                ? " · Google Sheet updated"
+                : " · Google Sheet NOT updated"),
           );
           await loadFromDB();
         } catch {
@@ -3311,6 +3313,27 @@ export default function AccountingPage() {
     },
     [monthKey],
   );
+
+  const [sheetSyncing, setSheetSyncing] = useState(false);
+  const syncSheet = async () => {
+    setSheetSyncing(true);
+    setImportResult("");
+    try {
+      const res = await fetch("/api/accounting/sheet-sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ month: monthKey }),
+      });
+      const data = await res.json().catch(() => ({}));
+      setImportResult(
+        res.ok
+          ? `✓ Google Sheet "${data.tab}" updated (${data.rows} lines)`
+          : `Google Sheet: ${data.error || data.skipped || "sync failed"}`,
+      );
+    } finally {
+      setSheetSyncing(false);
+    }
+  };
 
   const handleSaveReceipt = async (
     id: string,
@@ -3445,6 +3468,18 @@ export default function AccountingPage() {
                       )}
                     </button>
                   )}
+
+                  <button
+                    onClick={syncSheet}
+                    disabled={sheetSyncing}
+                    title="Rebuild this month's tab in the Accounting Google Sheet"
+                    className="px-3 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 transition flex items-center gap-1.5 text-sm font-medium"
+                  >
+                    <RefreshCw
+                      className={`w-4 h-4 ${sheetSyncing ? "animate-spin" : ""}`}
+                    />
+                    {sheetSyncing ? "Syncing…" : "Sync to Sheet"}
+                  </button>
 
                   <label
                     className={`px-3 py-2 rounded-lg transition flex items-center gap-1.5 cursor-pointer text-sm font-medium ${importing ? "bg-blue-400 text-white cursor-not-allowed" : "bg-blue-600 text-white hover:bg-blue-700"}`}
