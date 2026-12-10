@@ -371,7 +371,7 @@ def email_link(since_ts, host, timeout=240, carrier=""):
         {w for w in re.findall(r"[a-z]{4,}", (carrier or "").lower())} - GENERIC_WORDS)
     end = time.time() + timeout
     while time.time() < end:
-        time.sleep(6)
+        _wait_ticking(6)
         for user, pw in _code_inboxes():
             try:
                 m = imaplib.IMAP4_SSL(IMAP_HOST)
@@ -411,7 +411,7 @@ def admin_code(host, carrier):
     log(f"[code] waiting for admin to enter the {carrier} authenticator code")
     end = time.time() + 600
     while time.time() < end:
-        time.sleep(8)
+        _wait_ticking(8)
         try:
             r = requests.get(f"{ASTRAL}/reminders/code", params={"host": host},
                              headers=HEADERS, timeout=20).json()
@@ -729,10 +729,12 @@ class Live:
         self.hold = False    # admin pressed Pause: finish nothing new until Resume
         self.defer, self.pending = False, None  # hold a Take control until the AI's step is recorded
         self.tips = []  # tips typed on the admin page while the AI works (no Take control)
+        self._control = None   # Take control / Stop that came back from astral, not acted on yet
+        self._sending = False  # a ping is on its way (sent in the background, never holds up the work)
 
     def start(self, task, status):
         self.task, self.last, self.paused, self.defer, self.pending = task, 0.0, False, False, None
-        self.tips = []
+        self.tips, self._control = [], None
         self.status = status
         log(f"[live] {status}")
 
@@ -742,37 +744,49 @@ class Live:
         if page is not None:
             self.tick(page, force=True)
 
-    def tick(self, page=None, force=False):
-        if not force and time.time() - self.last < LIVE_EVERY:
-            return
-        self.last = time.time()
-        t = self.task or {}
-        names = t.get("names") or []
-        body = {"computer": NAME, "id": t.get("id", ""), "carrier": names[0] if names else "",
-                "policy": t.get("policy") or (t.get("search") or {}).get("policy") or "",
-                "note": self.status, "url": "", "screenshot": ""}
-        if page is not None:
-            try:
-                body["url"] = page.url
-            except Exception:
-                pass
-            # Every 2s while someone watches, and at least every 10s otherwise,
-            # so the admin page never shows an empty box during a check
-            if not self.paused and t.get("id") and (
-                    self.watching or time.time() - getattr(self, "last_shot", 0) >= 10):
-                body["screenshot"] = _shot(page)
-                self.last_shot = time.time()
+    def _send(self, body):
+        """Runs in the background: the trip to astral never slows the browser down."""
         try:
-            r = api("/reminders/live", body, tries=1, timeout=8)  # never hold up a check for the live view
+            r = api("/reminders/live", body, tries=1, timeout=8)
         except Exception:
-            return  # astral not updated yet / network blip: never break a check over this
-        was = self.watching
-        self.watching = bool(r.get("watching"))
-        if self.watching and not was:
-            self.last = 0.0  # someone just opened the page: send a screenshot right away
-        self.hold = bool(r.get("paused"))
-        self.tips += [str(x).strip() for x in (r.get("tips") or []) if str(x).strip()]
-        control = r.get("control") or (None if self.defer else self.pending)
+            r = None  # astral not updated yet / network blip: never break a check over this
+        if r:
+            was = self.watching
+            self.watching = bool(r.get("watching"))
+            if self.watching and not was:
+                self.last = 0.0  # someone just opened the page: send a screenshot right away
+            self.hold = bool(r.get("paused"))
+            self.tips += [str(x).strip() for x in (r.get("tips") or []) if str(x).strip()]
+            if r.get("control") and body.get("id") and body["id"] == (self.task or {}).get("id"):
+                self._control = r["control"]
+        self._sending = False
+
+    def tick(self, page=None, force=False):
+        t = self.task or {}
+        if not self._sending and (force or time.time() - self.last >= LIVE_EVERY):
+            self.last = time.time()
+            names = t.get("names") or []
+            body = {"computer": NAME, "id": t.get("id", ""), "carrier": names[0] if names else "",
+                    "policy": t.get("policy") or (t.get("search") or {}).get("policy") or "",
+                    "note": self.status, "url": "", "screenshot": ""}
+            if page is not None:
+                try:
+                    body["url"] = page.url
+                except Exception:
+                    pass
+                # Every second while someone watches, and at least every 10s otherwise. The
+                # screenshot is taken here (the browser can't be used from two threads)
+                if not self.paused and t.get("id") and (
+                        self.watching or time.time() - getattr(self, "last_shot", 0) >= 10):
+                    body["screenshot"] = _shot(page)
+                    self.last_shot = time.time()
+            self._sending = True
+            threading.Thread(target=self._send, args=(body,), daemon=True).start()
+        # Stop / Take control: checked on every tick, not only when a ping goes out
+        control = self._control or (None if self.defer else self.pending)
+        if not control:
+            return
+        self._control = None
         if self.paused or not t.get("id"):
             return
         if self.defer:
@@ -912,6 +926,8 @@ def human_type(loc, text):
     for n, ch in enumerate(text, 1):
         kb.type(ch)
         time.sleep(random.uniform(0.07, 0.22))
+        if n % 4 == 0:
+            live.tick(loc.page)
         if n == pause_at:
             time.sleep(random.uniform(0.3, 0.8))
             pause_at += random.randint(4, 9)
@@ -961,16 +977,17 @@ def click_or_enter(page, sel, field_sel):
 # Scroll the page and every scrollable box top to bottom (some summary pages only load
 # the billing / last payment parts once you scroll to them), then back to the top.
 SCROLL_ALL_JS = r"""async () => {
+  const until = Date.now() + 2500;  // never more than a few seconds, so Stop / Take control answer
   const boxes = [document.scrollingElement, ...[...document.querySelectorAll("body *")].filter((e) =>
-    e.scrollHeight > e.clientHeight + 40 && /(auto|scroll)/.test(getComputedStyle(e).overflowY))].filter(Boolean).slice(0, 12);
+    e.scrollHeight > e.clientHeight + 40 && /(auto|scroll)/.test(getComputedStyle(e).overflowY))].filter(Boolean).slice(0, 8);
   for (const el of boxes) {
-    const step = Math.max(300, el.clientHeight * 0.8);
-    for (let y = 0; y < Math.min(el.scrollHeight, 25000); y += step) {
+    const step = Math.max(400, el.clientHeight * 0.9);
+    for (let y = 0; y < Math.min(el.scrollHeight, 15000) && Date.now() < until; y += step) {
       el.scrollTop = y;
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 80));
     }
   }
-  await new Promise((r) => setTimeout(r, 400));
+  await new Promise((r) => setTimeout(r, 250));
   boxes.forEach((el) => { el.scrollTop = 0; });
   return boxes.length;
 }"""
@@ -995,6 +1012,7 @@ def read_page(page):
                 fr.evaluate(SCROLL_ALL_JS)
             except Exception:
                 pass
+            live.tick(page)
         parts = []
         for i, fr in enumerate(page.frames):
             try:
@@ -1474,7 +1492,7 @@ def _ai_shot(page):
                 pass
     try:
         marks(True)
-        return base64.b64encode(page.screenshot(type="jpeg", quality=70)).decode()
+        return _shot(page, 70)
     except Exception:
         return ""
     finally:
@@ -1812,6 +1830,7 @@ def _scroll_all(page):
             fr.evaluate(SCROLL_ALL_JS)
         except Exception:
             pass
+        live.tick(page)
 
 
 def _dig_for_due(page):
@@ -1902,15 +1921,17 @@ def _ai_trim(steps):
     lines = "\n".join(f"{n}. {_step_words(st)}" for n, st in enumerate(steps, 1))
     try:
         r = requests.post("https://api.openai.com/v1/chat/completions",
-                          headers={"Authorization": f"Bearer {key}"}, timeout=60,
+                          headers={"Authorization": f"Bearer {key}"}, timeout=25,
                           json={"model": os.getenv("DUE_AGENT_MODEL", "gpt-4.1-mini"), "temperature": 0,
                                 "response_format": {"type": "json_object"},
                                 "messages": [{"role": "user", "content": (
                                     "These are the steps taken on an insurance agent website, after signing in, to "
                                     "open one policy and reach the page with its due date. Remove the steps that "
-                                    "weren't needed: detours, wrong clicks, repeated searches, tabs opened and left. "
-                                    "Keep the order. Always keep typing the policy number, running the search, "
-                                    "opening the policy result, and the last click that showed the billing. "
+                                    "weren't needed: detours, wrong clicks, repeated searches, tabs opened and left, "
+                                    "a menu opened and then closed. Keep the order. Always keep typing the policy "
+                                    "number, running the search (button or Enter), opening the policy result, any "
+                                    "menu click needed to reach the search box, and the last click that showed the "
+                                    "billing. When unsure, keep the step. "
                                     'Answer JSON only: {"keep":[step numbers]}\n\n' + lines)}]})
         r.raise_for_status()
         keep = json.loads(r.json()["choices"][0]["message"]["content"]).get("keep") or []
@@ -2052,7 +2073,7 @@ def _on_login(page):
 _cdp = {}  # page -> its DevTools session, for fast screenshots
 
 
-def _shot(page):
+def _shot(page, quality=45):
     """Screenshot for the admin page, fast. Playwright's page.screenshot waits for fonts
     and a quiet page (up to 30s on busy carrier sites), which froze the live view and
     made Take control show "Waiting for the screen". Chrome's own capture doesn't wait."""
@@ -2067,7 +2088,7 @@ def _shot(page):
             cdp = page.context.new_cdp_session(page)
             _cdp.clear() if len(_cdp) > 20 else None
             _cdp[id(page)] = cdp
-        r = cdp.send("Page.captureScreenshot", {"format": "jpeg", "quality": 45})
+        r = cdp.send("Page.captureScreenshot", {"format": "jpeg", "quality": quality})
         if r and r.get("data"):
             return r["data"]
     except Exception:
@@ -2191,8 +2212,19 @@ def _help_loop(ctx, page, task, question, forced):
     steps, deadline, last_frame = [], time.time() + wait, time.time()
     hints_given = task.setdefault("_hints_given", [])
     choose = None  # a dropdown the admin clicked: its options, shown on the admin page
+    last_act, npages = 0.0, len(ctx.pages)
     while time.time() < deadline:
-        acts = api("/reminders/help/take", {"id": hid}).get("actions") or []
+        # A click opened a new tab (or the tab closed): show the one in front
+        if len(ctx.pages) > npages or page.is_closed():
+            page = ctx.pages[-1]
+            last_frame = 0
+        npages = len(ctx.pages)
+        try:
+            acts = api("/reminders/help/take", {"id": hid}, tries=2, timeout=15).get("actions") or []
+        except Exception:
+            acts = []
+        if acts:
+            last_act = time.time()
         for a in acts:
             deadline = max(deadline, time.time() + wait)  # someone is helping
             t = a.get("type")
@@ -2229,10 +2261,7 @@ def _help_loop(ctx, page, task, question, forced):
                             # A row/link showing this policy: found by the number next time
                             st["target"] = {**desc, "id": "", "text": "{policy}"}
                         steps.append(st)
-                    settle(page, 2000)
-                    if len(ctx.pages) > before:
-                        page = ctx.pages[-1]
-                        settle(page, 2000)
+                    time.sleep(0.15)  # no waiting for the page: new screens stream in right after
                 elif t == "select":
                     x, y, value = float(a["x"]), float(a["y"]), str(a.get("value") or "")
                     desc = page.evaluate(POINT_JS, [x, y])
@@ -2245,13 +2274,13 @@ def _help_loop(ctx, page, task, question, forced):
                         desc.pop("label", None)
                         desc.pop("full", None)
                         steps.append({"do": "select", "target": desc, "option": value})
-                    settle(page, 2500)
+                    time.sleep(0.15)
                 elif t == "type":
                     text = str(a.get("text") or "")
                     focused = page.evaluate(FOCUS_JS)
-                    for ch in text:  # one key at a time, like a person
+                    for ch in text:  # one key at a time, at your own typing speed
                         page.keyboard.type(ch)
-                        time.sleep(random.uniform(0.05, 0.16))
+                        time.sleep(random.uniform(0.015, 0.045))
                     if focused and not focused.pop("secret", False):
                         prev = steps[-1] if steps and steps[-1]["do"] == "type" and steps[-1]["target"] == focused else None
                         full = (prev["text"] if prev and prev["text"] != "{policy}" else (policy if prev else "")) + text
@@ -2267,21 +2296,17 @@ def _help_loop(ctx, page, task, question, forced):
                         steps[-1]["enter"] = True
                     if a["key"] == "Backspace" and steps and steps[-1]["do"] == "type" and steps[-1]["text"] != "{policy}":
                         steps[-1]["text"] = steps[-1]["text"][:-1]
-                    if a["key"] == "Enter":
-                        settle(page, 2000)
                 elif t == "goto" and str(a.get("url") or "").startswith("http"):
-                    page.goto(a["url"], wait_until="domcontentloaded", timeout=45000)
+                    page.goto(a["url"], wait_until="commit", timeout=45000)
                     steps.append({"do": "goto", "url": a["url"]})
-                    settle(page)
                 elif t == "scroll":
                     if a.get("x") is not None and a.get("y") is not None:
                         page.mouse.move(float(a["x"]), float(a["y"]))  # scroll the part under the mouse
                     page.mouse.wheel(0, max(-3000.0, min(3000.0, float(a.get("dy") or 500))))
                     time.sleep(0.15)
                 elif t == "back":
-                    page.go_back(wait_until="domcontentloaded", timeout=30000)
+                    page.go_back(wait_until="commit", timeout=30000)
                     steps.append({"do": "back"})
-                    settle(page)
                 elif t == "hint":  # a tip typed on the admin page: remembered, and done right now
                     tip = str(a.get("text") or "").strip()
                     add_hint(page.url, tip)
@@ -2296,15 +2321,19 @@ def _help_loop(ctx, page, task, question, forced):
                     hints_given.append(f"{a.get('text') or 'look here'} (near: {near[:120]})")
             except Exception as e:
                 log(f"[help] action {t} failed: {e}")
-        if acts or time.time() - last_frame > 1.2:
+        busy = time.time() - last_act < 8  # you're using it: stream the screen fast
+        if acts or time.time() - last_frame > (0.3 if busy else 1.2):
             try:
                 title = page.title()
             except Exception:
                 title = ""
-            api("/reminders/help/frame", {"id": hid, "url": page.url, "title": title, "screenshot": _shot(page),
-                                          "select": choose})
+            try:
+                api("/reminders/help/frame", {"id": hid, "url": page.url, "title": title,
+                                              "screenshot": _shot(page), "select": choose}, tries=1, timeout=10)
+            except Exception:
+                pass
             last_frame = time.time()
-        time.sleep(0.25)
+        time.sleep(0.05 if busy else 0.25)
     api("/reminders/help/close", {"id": hid, "status": "timeout"})
     if forced:
         return "timeout", page, steps
@@ -2544,37 +2573,57 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         if err:  # the AI signs in first, then the saved way is still used
             pending_saved = _saved_steps(site, recipe_key)
 
-    saved_failed = False
-    # 1) Saved steps for this site: no AI
-    if saved:
-        live.say(f"Following the {len(saved)} saved steps for {site}", page)
+    def replay(steps, what):
+        """Run saved steps with no AI. The page with the policy open, or None (back on home)."""
+        cur = page
         try:
-            cur = page
-            for step in saved:
+            for step in steps:
                 cur = _do_step(ctx, cur, step, policy)
             if _policy_in(policy, _page_text(cur)):
-                # The policy is open: that's what these steps are for. The clicks you showed
-                # after it opens (e.g. the Payments tab) and reading the due date come next
-                log(f"[agent] {site}: saved steps worked")
-                _lesson_ok(site, recipe_key)
-                out, cur = _read_until_clear(ctx, cur, task)
-                if cur is not page:
-                    cur.close()
-                return out
+                return cur
+            log(f"[agent] {site}: {what} didn't open the policy")
+        except Exception as e:
+            log(f"[agent] {site}: {what} failed ({str(e)[:100]})")
+        if cur is not page:
+            try:
+                cur.close()
+            except Exception:
+                pass
+        page.goto(home, wait_until="domcontentloaded", timeout=45000)
+        settle(page)
+        return None
+
+    saved_failed = False
+    # 1) Saved steps for this site: no AI. The shortened way first; if it dropped a step that
+    #    was needed, the full way you showed (also no AI), which then becomes the saved way.
+    if saved:
+        live.say(f"Following the {len(saved)} saved steps for {site}", page)
+        cur = replay(saved, "the saved steps")
+        if cur is None:
+            full = _saved_steps(site, recipe_key + "_full")
+            if full and full != saved:
+                live.say(f"Trying the full {len(full)} steps for {site}", page)
+                cur = replay(full, "the full saved steps")
+                if cur is not None:
+                    log(f"[learn] {site}: the shortened way missed a step, using the full {len(full)} steps")
+                    save_recipe(site, recipe_key, full)
+                    _save_lesson(site, policy, full, "saved", True, replay=True, key=recipe_key)
+        if cur is not None:
+            # The policy is open: that's what these steps are for. The clicks you showed
+            # after it opens (e.g. the Payments tab) and reading the due date come next
+            log(f"[agent] {site}: saved steps worked (no AI)")
+            _lesson_ok(site, recipe_key)
+            out, cur = _read_until_clear(ctx, cur, task)
             if cur is not page:
                 cur.close()
-            saved_failed = True
-            log(f"[agent] {site}: saved steps didn't reach the due date, AI takes over")
-        except Exception as e:
-            saved_failed = True
-            log(f"[agent] {site}: saved steps failed ({e}), asking AI")
-        try:  # every screen stops using that way; the AI's new way replaces it
+            return out
+        saved_failed = True
+        log(f"[agent] {site}: saved steps didn't open the policy, AI takes over")
+        try:  # after 3 misses in a row every screen stops using that way
             api("/reminders/lesson/bad", {"site": site, "key": recipe_key}, tries=2)
             _lesson_cache.pop(site, None)
         except Exception:
             pass
-        page.goto(home, wait_until="domcontentloaded", timeout=45000)
-        settle(page)
 
     # 2) AI drives the site, one action at a time; a person helps when it's stuck
     cur, history, steps = page, [], []
@@ -2815,9 +2864,10 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         # as a placeholder, when they work for any policy (they use the policy number, or
         # they start from a policy page, like clicking the Billing tab)
         steps = _compact(steps)
-        replay_steps = [st for st in steps if not st.get("login")]
-        if not helped:  # what a person showed is kept as shown; only the AI's own wandering is trimmed
-            replay_steps = _ai_trim(replay_steps)
+        full_steps = [st for st in steps if not st.get("login")]
+        # Streamlined before saving (detours, wrong clicks, repeats). The full way is kept too:
+        # if the short one ever misses a step, the full one runs, still with no AI
+        replay_steps = _ai_trim(full_steps)
         steps = [st for st in steps if st.get("login")] + replay_steps
         uses_policy = any(st.get("text") == "{policy}" or (st.get("target") or {}).get("text") == "{policy}"
                           for st in replay_steps)
@@ -2826,7 +2876,11 @@ def run_agent(ctx, page, task, recipe_key="agent"):
             replay = False  # the saved way still works and is as short: keep it
         if replay:
             save_recipe(site, recipe_key, replay_steps)
-            log(f"[learn] {site}: new saved way, {len(replay_steps)} steps")
+            log(f"[learn] {site}: new saved way, {len(replay_steps)} steps"
+                + (f" (shortened from {len(full_steps)})" if len(full_steps) > len(replay_steps) else ""))
+            if recipe_key != "_resumed" and len(full_steps) > len(replay_steps):
+                _save_lesson(site, policy, full_steps, "person" if helped else "AI", True,
+                             replay=True, key=recipe_key + "_full")
         # Every run that got there (with your help or not) is an example for the AI next time
         _save_lesson(site, policy, steps, "person" if helped else "AI", True,
                      replay=replay and recipe_key != "_resumed", key=recipe_key)
@@ -3583,12 +3637,15 @@ def take_over(ctx, task, question=None):
     if steps:
         steps = _compact(steps)
         site = site_domain(urlparse(steps[0].get("url") or page.url).hostname or "")
-        replay_steps = [st for st in steps if not st.get("login")]  # yours: kept as you did it
+        full_steps = [st for st in steps if not st.get("login")]
+        replay_steps = _ai_trim(full_steps)  # streamlined; your full way is kept as the backup
         steps = [st for st in steps if st.get("login")] + replay_steps
         replay = task.get("mode") == "agent" and any(
             st.get("text") == "{policy}" or (st.get("target") or {}).get("text") == "{policy}" for st in replay_steps)
         if replay:
             save_recipe(site, "agent", replay_steps)
+            if len(full_steps) > len(replay_steps):
+                _save_lesson(site, policy, full_steps, "person", True, replay=True, key="agent_full")
         _save_lesson(site, policy, steps, "person", True, replay=replay, key="agent")
     out, page = _read_until_clear(ctx, page, {**task, "policy": policy})
     return out
@@ -3690,7 +3747,7 @@ def main():
                             result = {"error": f"SITE_DOWN: {e}"[:300], "text": ""}
                         except Stopped:
                             log(f"[policy] {task['id']}: stopped from the admin page")
-                            result = {"error": "Stopped from the admin page", **read_page(ctx.pages[-1])}
+                            result = {"error": "Stopped from the admin page", "text": "", "finalUrl": ""}
                         except TakeOver:
                             result = take_over(ctx, task)
                         except Exception as e:

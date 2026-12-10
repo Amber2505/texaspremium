@@ -851,21 +851,23 @@ export default function CloudHelp() {
     } catch {}
   }, []);
 
-  const active = help.length > 0 || screens.some((s) => s.busy);
-  // Fast refresh while they're working or you're in control, slow when idle
+  const helping = help.length > 0;
+  const active = helping || screens.some((s) => s.busy);
+  // You're using the screen: refresh fast so it feels like your own browser. Slower while it
+  // works on its own, slow when idle
   useEffect(() => {
     let stop = false;
     let t: ReturnType<typeof setTimeout>;
     const loop = async () => {
       await load();
-      if (!stop) t = setTimeout(loop, active ? 700 : 3000);
+      if (!stop) t = setTimeout(loop, helping ? 250 : active ? 700 : 3000);
     };
     loop();
     return () => {
       stop = true;
       clearTimeout(t);
     };
-  }, [load, active]);
+  }, [load, active, helping]);
 
   if (!screens.length && !help.length) return null;
   const names = screens.map((s) => s.computer);
