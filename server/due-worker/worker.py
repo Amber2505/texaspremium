@@ -1214,15 +1214,40 @@ def _wait_signed_in(page, frame, timeout=12000):
     settle(page, 3000)
 
 
+# A tip like "email is name@x.com" / "username: tpins01": the sign-in uses that name
+# (the password always comes from Bitwarden, never from a tip)
+TIP_EMAIL_RE = re.compile(r"\b(?:e-?mail|user\s*name|user\s*id|login)\b[^@\n]{0,25}?([\w.+-]+@[\w-]+(?:\.[\w-]+)+)", re.I)
+TIP_USER_RE = re.compile(r"\b(?:user\s*name|user\s*id|login(?:\s*id)?)\s*(?:is|:|=)\s*[\"']?([\w.@+-]{3,})", re.I)
+
+
+def _tip_username(*hosts):
+    for h in hosts:
+        if not h:
+            continue
+        for tip in reversed(_user_hints(f"https://{h}")):
+            note = tip.get("note") or ""
+            m = TIP_EMAIL_RE.search(note) or TIP_USER_RE.search(note)
+            if m:
+                return m.group(1).strip(".,;\"'")
+    return None
+
+
 def _find_cred(host, home_host, carrier):
     """Bitwarden login for this sign-in page: its own site, then the carrier's portal
-    site (sign-in often happens on a different address), then the carrier's name."""
+    site (sign-in often happens on a different address), then the carrier's name.
+    A username you gave in a tip for the site wins over Bitwarden's."""
+    cred = None
     for h in (host, home_host):
-        if h:
+        if h and not cred:
             cred = vault.login_for(h)
-            if cred:
-                return cred
-    return vault.login_by_name([carrier]) if carrier else None
+    if not cred and carrier:
+        cred = vault.login_by_name([carrier])
+    user = _tip_username(host, home_host)
+    if cred and user and user != cred.get("user"):
+        log(f"[login] {site_domain(host or home_host or '')}: using the username from your tip ({user}), "
+            f"not the one in Bitwarden '{cred.get('item')}'")
+        cred = {**cred, "user": user}
+    return cred
 
 
 def _mfa(fr):
@@ -2146,7 +2171,11 @@ def _follow_tip(ctx, page, task, tip, steps, hid):
         log(f"[tip] {tip!r} -> {json.dumps(act)[:160]}")
         by_i = {e["i"]: e for e in obs["elements"]}
         try:
-            if kind in ("done", "fail", "login", None):
+            if kind == "login":  # a sign-in form: type the login (your tip's username, Bitwarden's password)
+                problem = _ai_login(page, act, by_i, urlparse(page.url).hostname or "", names[0] if names else "")
+                history.append("login" + (f"  -> {problem}" if problem else ""))
+                continue
+            if kind in ("done", "fail", None):
                 break
             if kind == "wait":
                 settle(page, 3000)
