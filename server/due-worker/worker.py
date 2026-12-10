@@ -728,9 +728,11 @@ class Live:
         self.paused = False  # True while a person is driving (help mode) or a report runs
         self.hold = False    # admin pressed Pause: finish nothing new until Resume
         self.defer, self.pending = False, None  # hold a Take control until the AI's step is recorded
+        self.tips = []  # tips typed on the admin page while the AI works (no Take control)
 
     def start(self, task, status):
         self.task, self.last, self.paused, self.defer, self.pending = task, 0.0, False, False, None
+        self.tips = []
         self.status = status
         log(f"[live] {status}")
 
@@ -769,6 +771,7 @@ class Live:
         if self.watching and not was:
             self.last = 0.0  # someone just opened the page: send a screenshot right away
         self.hold = bool(r.get("paused"))
+        self.tips += [str(x).strip() for x in (r.get("tips") or []) if str(x).strip()]
         control = r.get("control") or (None if self.defer else self.pending)
         if self.paused or not t.get("id"):
             return
@@ -1422,7 +1425,7 @@ FIND_JS = r"""(d) => {
   if (!vis(el) && d.text === "{policy}" && d.policy) el = [...document.querySelectorAll(d.tag || "a")].find((e) => vis(e) &&
     norm(e.innerText || e.value).includes(norm(d.policy))) || null;
   else if (!vis(el) && d.text) el = [...document.querySelectorAll(d.tag || "*")].find((e) => vis(e) &&
-    (e.innerText || e.value || e.title || "").trim().replace(/\s+/g, " ").slice(0, 50) === d.text) || null;
+    (e.innerText || e.value || e.title || e.getAttribute("aria-label") || "").trim().replace(/\s+/g, " ").slice(0, 50) === d.text) || null;
   if (!vis(el)) return false;
   el.setAttribute("data-tp", "r");
   return true;
@@ -1641,13 +1644,19 @@ def _do_step(ctx, page, step, policy):
         page.go_back(wait_until="domcontentloaded", timeout=30000)
     else:
         loc = None
-        for fr in page.frames:  # the button may be inside a frame
-            try:
-                if fr.evaluate(FIND_JS, {**step["target"], "policy": policy}):
-                    loc = fr.locator("[data-tp=r]").first
+        until = time.time() + float(os.getenv("DUE_STEP_WAIT_SEC", "15"))
+        while loc is None:  # slow sites: give the button time to show up before calling it broken
+            for fr in page.frames:  # the button may be inside a frame
+                try:
+                    if fr.evaluate(FIND_JS, {**step["target"], "policy": policy}):
+                        loc = fr.locator("[data-tp=r]").first
+                        break
+                except Exception:
+                    continue
+            if loc is None:
+                if time.time() > until:
                     break
-            except Exception:
-                continue
+                _wait_live(page, 0.5)
         if loc is None:
             raise RuntimeError(f"step target not found: {step['target']}")
         if step["do"] == "select":
@@ -1961,7 +1970,8 @@ POINT_JS = r"""([x, y]) => {
   const sel = el.tagName === "SELECT";
   return { tag: el.tagName.toLowerCase(), id: el.id || "", name: el.getAttribute("name") || "",
     placeholder: el.placeholder || "",
-    text: sel ? "" : (el.innerText || el.value || el.title || "").trim().replace(/\s+/g, " ").slice(0, 50),
+    text: sel ? "" : (el.innerText || el.value || el.title || el.getAttribute("aria-label") || "").trim().replace(/\s+/g, " ").slice(0, 50),
+    full: sel ? "" : (el.innerText || "").replace(/\s+/g, " ").slice(0, 400),
     options: sel ? [...el.options].map((o) => o.text.trim()).filter(Boolean).slice(0, 60) : null,
     label: sel ? ((el.labels && el.labels[0] && el.labels[0].innerText.trim()) || el.getAttribute("aria-label") || el.name || "").slice(0, 60) : "" };
 }"""
@@ -2205,15 +2215,18 @@ def _help_loop(ctx, page, task, question, forced):
                         choose = {"x": x, "y": y, "label": desc.get("label") or "", "options": desc["options"]}
                         last_frame = 0
                         continue
+                    full = ""
                     if desc:
                         desc.pop("options", None)
                         desc.pop("label", None)
+                        full = desc.pop("full", "") or ""
                     before = len(ctx.pages)
                     page.mouse.move(x - 3, y - 2)
                     page.mouse.click(x, y, delay=random.randint(30, 70))
                     if desc and (desc["id"] or desc["name"] or desc["placeholder"] or desc["text"]):
                         st = {"do": "click", "target": desc, "login": login_now}
-                        if policy and _norm_js(policy) in _norm_js(desc["text"]):
+                        if policy and _policy_in(policy, full or desc["text"] or ""):
+                            # A row/link showing this policy: found by the number next time
                             st["target"] = {**desc, "id": "", "text": "{policy}"}
                         steps.append(st)
                     settle(page, 2000)
@@ -2230,6 +2243,7 @@ def _help_loop(ctx, page, task, question, forced):
                     if desc:
                         desc.pop("options", None)
                         desc.pop("label", None)
+                        desc.pop("full", None)
                         steps.append({"do": "select", "target": desc, "option": value})
                     settle(page, 2500)
                 elif t == "type":
@@ -2376,6 +2390,14 @@ def _save_lesson(site, policy, steps, by, worked, replay=False, key="agent"):
     _lesson_cache.pop(site, None)
 
 
+def _lesson_ok(site, key):
+    """The saved way worked again: astral resets its misses."""
+    try:
+        api("/reminders/lesson/ok", {"site": site, "key": key}, tries=1, timeout=10)
+    except Exception:
+        pass
+
+
 def _migrate_recipes():
     """One time: send the steps learned before (recipes.json) to astral as lessons."""
     data = recipes()
@@ -2415,7 +2437,7 @@ def _read_until_clear(ctx, pg, task):
     amount, autopay). If it can't, ask you to show it (go to the right tab, Mark the due
     date and amount, or type a tip) instead of giving up. Only Skip moves on."""
     policy = task.get("policy") or ""
-    pg = _after_open(ctx, pg, policy)
+    pg = pg if task.get("_after_done") else _after_open(ctx, pg, policy)
     out, shown = read_page(pg), []
     for _ in range(int(os.getenv("DUE_READ_HELP_ROUNDS", "5"))):
         try:
@@ -2478,6 +2500,7 @@ def _after_open(ctx, pg, policy):
 def run_agent(ctx, page, task, recipe_key="agent"):
     policy, names = task["policy"], task.get("names") or []
     carrier = names[0] if names else "this carrier"
+    task.pop("_after_done", None)
     start = _portal_override(names) or task.get("portal") or _portal_memory(names) or vault.site_for(names)
     helped = False
 
@@ -2514,9 +2537,12 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         check_down(page)
     if err:
         log(f"[agent] {site}: {err}. The AI will look at the screen and try to sign in")
+    pending_saved = None
     if not task.get("here"):
         home = page.url
         saved = None if err else _saved_steps(site, recipe_key)
+        if err:  # the AI signs in first, then the saved way is still used
+            pending_saved = _saved_steps(site, recipe_key)
 
     saved_failed = False
     # 1) Saved steps for this site: no AI
@@ -2526,8 +2552,11 @@ def run_agent(ctx, page, task, recipe_key="agent"):
             cur = page
             for step in saved:
                 cur = _do_step(ctx, cur, step, policy)
-            if _on_policy_page(cur, policy):
+            if _policy_in(policy, _page_text(cur)):
+                # The policy is open: that's what these steps are for. The clicks you showed
+                # after it opens (e.g. the Payments tab) and reading the due date come next
                 log(f"[agent] {site}: saved steps worked")
+                _lesson_ok(site, recipe_key)
                 out, cur = _read_until_clear(ctx, cur, task)
                 if cur is not page:
                     cur.close()
@@ -2570,6 +2599,30 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                     return {"error": err, **read_page(cur)}
                 helped = True
                 continue
+            if pending_saved and not _on_login(cur):
+                trying, pending_saved = pending_saved, None
+                live.say(f"Signed in. Following the {len(trying)} saved steps for {site}", cur)
+                try:
+                    for step in trying:
+                        cur = _do_step(ctx, cur, step, policy)
+                    if _policy_in(policy, _page_text(cur)):
+                        log(f"[agent] {site}: saved steps worked after signing in")
+                        _lesson_ok(site, recipe_key)
+                        break
+                except Exception as e:
+                    log(f"[agent] {site}: saved steps after sign-in failed ({str(e)[:80]}), AI continues")
+            if live.tips:  # tips you typed on the admin page while it works: act on them now
+                for tip in live.tips:
+                    task.setdefault("_hints_given", []).append(tip)
+                    history.append(f"(the agency just told you: {tip!r}. Do that now)")
+                    log(f"[tip] live tip for {site}: {tip}")
+                live.tips = []
+                _lesson_cache.pop(site, None)
+            if not task.get("_after_done") and _policy_in(policy, _page_text(cur)) and \
+                    _saved_steps(site_domain(urlparse(cur.url).hostname or ""), "after_open"):
+                # The policy is open: do the clicks you showed for this site (e.g. the Payments tab)
+                task["_after_done"] = True
+                cur = _after_open(ctx, cur, policy)
             tips = site_hints(cur.url, start)
             mark = _find_mark(cur) if _policy_in(policy, _page_text(cur)) else None
             # With your own tips for this site the AI decides when it's there (so it can follow them,
@@ -2762,7 +2815,9 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         # as a placeholder, when they work for any policy (they use the policy number, or
         # they start from a policy page, like clicking the Billing tab)
         steps = _compact(steps)
-        replay_steps = _ai_trim([st for st in steps if not st.get("login")])
+        replay_steps = [st for st in steps if not st.get("login")]
+        if not helped:  # what a person showed is kept as shown; only the AI's own wandering is trimmed
+            replay_steps = _ai_trim(replay_steps)
         steps = [st for st in steps if st.get("login")] + replay_steps
         uses_policy = any(st.get("text") == "{policy}" or (st.get("target") or {}).get("text") == "{policy}"
                           for st in replay_steps)
@@ -3528,7 +3583,7 @@ def take_over(ctx, task, question=None):
     if steps:
         steps = _compact(steps)
         site = site_domain(urlparse(steps[0].get("url") or page.url).hostname or "")
-        replay_steps = _ai_trim([st for st in steps if not st.get("login")])
+        replay_steps = [st for st in steps if not st.get("login")]  # yours: kept as you did it
         steps = [st for st in steps if st.get("login")] + replay_steps
         replay = task.get("mode") == "agent" and any(
             st.get("text") == "{policy}" or (st.get("target") or {}).get("text") == "{policy}" for st in replay_steps)

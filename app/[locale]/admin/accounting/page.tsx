@@ -7,7 +7,6 @@ import React, { useState, useCallback, useEffect } from "react";
 import AdminShell from "../_components/AdminShell";
 import CodeGate from "../_components/CodeGate";
 import AgencyFeeChart from "./_components/AgencyFeeChart";
-import CarrierSweeps from "../_components/CarrierSweeps";
 import CashPayrollCard, {
   type CashPayrollEntry,
 } from "./_components/CashPayrollCard";
@@ -109,6 +108,7 @@ type MatchedReceipt = {
   matched: boolean;
   matchedBy: "reference" | "amount" | "manual" | null;
   note?: string;
+  wrongAuth?: { typed: string; correct: string };
 };
 
 type UnmatchedSquarePayment = { id: string; amount: number; createdAt: string };
@@ -189,6 +189,8 @@ function fmt(n: number) {
 function normalizeAuth(c: string) {
   return c.replace(/^0+/, "").toLowerCase();
 }
+// Several auth codes on one receipt: "123456/654321", "123456 654321", "123456-654321"…
+const AUTH_SPLIT = /[\s\/,+;&|.\-]+/;
 function normalizeMethod(m: string) {
   const l = (m || "").toLowerCase();
   if (l.includes("credit card")) return "Credit Card";
@@ -418,6 +420,89 @@ function buildGlobalReconciliation(
         (b.referenceNo.trim().length > 0 ? 0 : 1),
     );
   const afterPass1A: typeof allCSVReceipts = [];
+  // Some of the cards were found by auth code, the rest is still missing
+  const partials: {
+    csv: (typeof allCSVReceipts)[number];
+    pays: typeof allSquarePayments;
+  }[] = [];
+  // Auth code found, but the amount disagrees: decided after all exact matches
+  const refMismatch: { csv: (typeof allCSVReceipts)[number]; ids: string[] }[] =
+    [];
+
+  // Same amount, prefer the same CST day, then the closest day
+  const pickByAmount = (csv: { amount: number; dateKey: string }) => {
+    const pool = allSquarePayments.filter(
+      (sp) => !usedSquare.has(sp.id) && Math.abs(sp.amount - csv.amount) < 0.02,
+    );
+    if (!pool.length) return undefined;
+    const t = new Date(csv.dateKey + "T12:00:00").getTime();
+    return pool.sort(
+      (a, b) =>
+        Math.abs(new Date(toCST(a.createdAt) + "T12:00:00").getTime() - t) -
+        Math.abs(new Date(toCST(b.createdAt) + "T12:00:00").getTime() - t),
+    )[0];
+  };
+
+  // Receipt's typed auth code(s) don't match the Square payment it belongs to
+  const authCheck = (
+    csv: { referenceNo: string },
+    sp: { authCode: string },
+  ) => {
+    const codes = (csv.referenceNo || "")
+      .split(AUTH_SPLIT)
+      .map((c) => c.trim())
+      .filter(Boolean);
+    if (!codes.length || !sp.authCode) return undefined;
+    if (codes.some((c) => normalizeAuth(c) === normalizeAuth(sp.authCode)))
+      return undefined;
+    return { typed: csv.referenceNo, correct: sp.authCode };
+  };
+
+  // Split card: unused Square payments within a day of the receipt that add
+  // up exactly to the amount (same day tried first, up to `max` payments)
+  const dayGap = (a: string, b: string) =>
+    Math.round(
+      Math.abs(
+        new Date(a + "T12:00:00").getTime() -
+          new Date(b + "T12:00:00").getTime(),
+      ) / 86400000,
+    );
+  const findSplit = (
+    dateKey: string,
+    amount: number,
+    min: number,
+    max: number,
+  ) => {
+    const goal = Math.round(amount * 100);
+    for (const gap of [0, 1]) {
+      const pool = allSquarePayments
+        .filter(
+          (sp) =>
+            !usedSquare.has(sp.id) &&
+            dayGap(toCST(sp.createdAt), dateKey) <= gap &&
+            sp.amount > 0 &&
+            Math.round(sp.amount * 100) <= goal + 1,
+        )
+        .slice(0, 30);
+      const picked: typeof allSquarePayments = [];
+      let found: typeof allSquarePayments | null = null;
+      const dfs = (i: number, sum: number) => {
+        if (found) return;
+        if (picked.length >= min && Math.abs(sum - goal) <= 1) {
+          found = [...picked];
+          return;
+        }
+        if (i >= pool.length || picked.length >= max || sum > goal + 1) return;
+        picked.push(pool[i]);
+        dfs(i + 1, sum + Math.round(pool[i].amount * 100));
+        picked.pop();
+        dfs(i + 1, sum);
+      };
+      dfs(0, 0);
+      if (found) return found as typeof allSquarePayments;
+    }
+    return null;
+  };
 
   sorted.forEach((csv) => {
     const refCodes = csv.referenceNo
@@ -456,7 +541,8 @@ function buildGlobalReconciliation(
         }
       }
     });
-    if (foundMatches.length === refCodes.length && foundMatches.length > 0) {
+    const found = foundMatches.reduce((s, m) => s + m.amount, 0);
+    if (foundMatches.length > 0 && Math.abs(found - csv.amount) < 0.02) {
       foundMatches.forEach((m) => usedSquare.add(m.id));
       matched.push({
         ...csv,
@@ -465,26 +551,53 @@ function buildGlobalReconciliation(
         matchedBy: "reference",
       });
     } else if (foundMatches.length > 0) {
-      foundMatches.forEach((m) => usedSquare.add(m.id));
-      const remaining =
-        csv.amount - foundMatches.reduce((s, m) => s + m.amount, 0);
-      matched.push({
-        ...csv,
-        squarePaymentId: foundMatches.map((m) => m.id).join(", "),
-        matched: true,
-        matchedBy: "reference",
-        note: `Partial: ${foundMatches.length}/${refCodes.length} cards, ${remaining > 0 ? `$${remaining.toFixed(2)} unaccounted` : "balanced"}`,
-      });
+      // Don't take it yet: the code may be another customer's (typo/copy)
+      refMismatch.push({ csv, ids: foundMatches.map((m) => m.id) });
     } else afterPass1A.push(csv);
   });
 
+  refMismatch.forEach(({ csv, ids }) => {
+    const exact = pickByAmount(csv);
+    if (exact) {
+      usedSquare.add(exact.id);
+      matched.push({
+        ...csv,
+        squarePaymentId: exact.id,
+        matched: true,
+        matchedBy: "amount",
+        note: "Wrong auth # on the receipt",
+        wrongAuth: authCheck(csv, exact),
+      });
+      return;
+    }
+    const pays = ids
+      .map((id) => allSquarePayments.find((sp) => sp.id === id))
+      .filter(
+        (p): p is (typeof allSquarePayments)[number] =>
+          !!p && !usedSquare.has(p.id),
+      );
+    if (!pays.length) {
+      afterPass1A.push(csv);
+      return;
+    }
+    pays.forEach((p) => usedSquare.add(p.id));
+    const sum = pays.reduce((s, p) => s + p.amount, 0);
+    if (sum < csv.amount - 0.01) {
+      // Less than the receipt: probably more cards, look for them at the end
+      partials.push({ csv, pays });
+      return;
+    }
+    matched.push({
+      ...csv,
+      squarePaymentId: pays.map((p) => p.id).join(", "),
+      matched: true,
+      matchedBy: "reference",
+      note: `Amount differs: Square ${fmt(sum)} vs Matrix ${fmt(csv.amount)}`,
+    });
+  });
+
   afterPass1A.forEach((csv) => {
-    const m = csv.referenceNo
-      ? allSquarePayments.find(
-          (sp) =>
-            !usedSquare.has(sp.id) && Math.abs(sp.amount - csv.amount) < 0.02,
-        )
-      : undefined;
+    const m = csv.referenceNo ? pickByAmount(csv) : undefined;
     if (m) {
       usedSquare.add(m.id);
       matched.push({
@@ -492,6 +605,7 @@ function buildGlobalReconciliation(
         squarePaymentId: m.id,
         matched: true,
         matchedBy: "amount",
+        wrongAuth: authCheck(csv, m),
       });
     } else
       unmatchedCSV.push({
@@ -545,11 +659,45 @@ function buildGlobalReconciliation(
         matched: true,
         matchedBy: "amount",
         note: "Timezone shift",
+        wrongAuth: authCheck(csv, m),
       });
     } else stillUnmatched.push(csv);
   });
+  // Partly found by auth code: find the rest of the cards
+  partials.forEach(({ csv, pays }) => {
+    const sum = pays.reduce((s, p) => s + p.amount, 0);
+    const rest = findSplit(csv.dateKey, csv.amount - sum, 1, 4);
+    const all = rest ? [...pays, ...rest] : pays;
+    (rest || []).forEach((p) => usedSquare.add(p.id));
+    const total = all.reduce((s, p) => s + p.amount, 0);
+    matched.push({
+      ...csv,
+      squarePaymentId: all.map((p) => p.id).join(", "),
+      matched: true,
+      matchedBy: "reference",
+      note: rest
+        ? `Split card: ${all.length} payments (only ${pays.length} auth # on the receipt)`
+        : `Amount differs: Square ${fmt(total)} vs Matrix ${fmt(csv.amount)}`,
+    });
+  });
+
+  // Nothing found at all: maybe paid with several cards
   unmatchedCSV.length = 0;
-  stillUnmatched.forEach((r) => unmatchedCSV.push(r));
+  stillUnmatched.forEach((r) => {
+    const split = findSplit(r.dateKey, r.amount, 2, 4);
+    if (!split) {
+      unmatchedCSV.push(r);
+      return;
+    }
+    split.forEach((p) => usedSquare.add(p.id));
+    matched.push({
+      ...r,
+      squarePaymentId: split.map((p) => p.id).join(", "),
+      matched: true,
+      matchedBy: "amount",
+      note: `Split card: ${split.length} payments add up exactly`,
+    });
+  });
 
   // Payments staff ignored (no Matrix receipt, with a note) aren't unmatched
   const ignoredIds = new Set(ignored.map((i) => i._id));
@@ -595,9 +743,20 @@ function Badge({ method }: { method: string }) {
 function ReceiptCard({
   receipt,
   onSave,
+  match,
+  onLink,
 }: {
   receipt: Receipt;
   onSave: (id: string, rows: ReceiptRow[], notes: string) => Promise<void>;
+  match?: {
+    ok: boolean;
+    square: number;
+    cards: number;
+    off: boolean;
+    how: string;
+    wrongAuth?: { typed: string; correct: string };
+  };
+  onLink?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -643,7 +802,13 @@ function ReceiptCard({
     : receipt.totalAmount;
 
   return (
-    <div className="border border-gray-200 rounded-lg bg-white overflow-hidden">
+    <div
+      className={`border rounded-lg overflow-hidden ${
+        match && !match.ok && !receipt.isVoided
+          ? "border-red-300 bg-red-50"
+          : "border-gray-200 bg-white"
+      }`}
+    >
       <div className="px-4 py-2.5 flex items-center gap-3 text-sm">
         <button
           onClick={() => !editing && setOpen(!open)}
@@ -669,6 +834,37 @@ function ReceiptCard({
         {receipt.methods.length > 1 && !receipt.isVoided && (
           <span className="text-xs px-2 py-0.5 bg-amber-100 text-amber-800 rounded flex-shrink-0">
             Split
+          </span>
+        )}
+        {match &&
+          !receipt.isVoided &&
+          (match.ok ? (
+            <span
+              title={match.how}
+              className={`text-xs px-2 py-0.5 rounded flex-shrink-0 ${
+                match.off
+                  ? "bg-amber-100 text-amber-800"
+                  : "bg-green-50 text-green-700"
+              }`}
+            >
+              {match.off ? "⚠" : "✓"} Square {fmt(match.square)}
+              {match.cards > 1 ? ` (${match.cards} cards)` : ""}
+            </span>
+          ) : (
+            <button
+              onClick={onLink}
+              title="Receipt in Matrix, but no payment in Square. Was the card charged? Click if it was paid with several cards."
+              className="text-xs px-2 py-0.5 rounded flex-shrink-0 bg-red-100 text-red-700 font-semibold hover:bg-red-200"
+            >
+              ✗ Not in Square
+            </button>
+          ))}
+        {match?.wrongAuth && !receipt.isVoided && (
+          <span
+            title={`The receipt has auth # ${match.wrongAuth.typed}, but the Square payment for this customer has ${match.wrongAuth.correct}. Fix the reference # in Matrix.`}
+            className="text-xs px-2 py-0.5 rounded flex-shrink-0 bg-red-100 text-red-700 font-semibold"
+          >
+            ⚠ Wrong auth # {match.wrongAuth.typed} → {match.wrongAuth.correct}
           </span>
         )}
         <div className="flex gap-1 flex-shrink-0">
@@ -1805,11 +2001,13 @@ function MonthCalendar({
   squareByDate,
   selectedDate,
   onSelectDay,
+  recon,
 }: {
   days: DaySummary[];
   squareByDate: Record<string, SquareDayData>;
   selectedDate: string;
   onSelectDay: (dateKey: string) => void;
+  recon: GlobalReconciliation | null;
 }) {
   const dayMap = new Map(days.map((d) => [d.dateKey, d]));
   const squareLoaded = Object.keys(squareByDate).length > 0;
@@ -1824,9 +2022,33 @@ function MonthCalendar({
   const firstDay = new Date(year, month, 1).getDay();
   const daysInMonth = new Date(year, month + 1, 0).getDate();
 
+  // Same per-transaction check as the day list below
+  const payAmt = new Map<string, number>();
+  Object.values(squareByDate).forEach((d) =>
+    (d.payments || []).forEach((p) => payAmt.set(p.id, p.amount)),
+  );
+
   const getStatus = (dateKey: string) => {
     const day = dayMap.get(dateKey);
     if (!day || !squareLoaded) return "no-data";
+    if (recon) {
+      const dayMatched = recon.matched.filter((m) => m.dateKey === dateKey);
+      const notInSquare = recon.unmatchedCSV.some((r) => r.dateKey === dateKey);
+      const noReceipt = recon.unmatchedSquare.some(
+        (sp) => toCST(sp.createdAt) === dateKey,
+      );
+      if (!dayMatched.length && !notInSquare && !noReceipt) return "no-data";
+      const wrong = dayMatched.some((m) => {
+        if (m.wrongAuth) return true;
+        const sq = (m.squarePaymentId || "")
+          .split(",")
+          .map((x) => x.trim())
+          .filter(Boolean)
+          .reduce((s, id) => s + (payAmt.get(id) || 0), 0);
+        return Math.abs(sq - m.amount) >= 0.02;
+      });
+      return notInSquare || noReceipt || wrong ? "mismatch" : "match";
+    }
     const csvCC = day.byMethod["Credit Card"] || 0;
     if (!squareByDate[dateKey] || csvCC === 0) return "no-data";
     const squareGross = squareByDate[dateKey]?.grossAmount || 0;
@@ -1972,6 +2194,9 @@ function DayBlock({
   squareByDate,
   squarePayouts,
   allDays,
+  recon,
+  onLink,
+  onIgnore,
 }: {
   day: DaySummary;
   onSaveReceipt: (
@@ -1982,8 +2207,96 @@ function DayBlock({
   squareByDate: Record<string, SquareDayData>;
   squarePayouts: PayoutWithEntries[];
   allDays: DaySummary[];
+  recon: GlobalReconciliation | null;
+  onLink: (r: MatchedReceipt, ids: string[]) => Promise<void>;
+  onIgnore: (sp: UnmatchedSquarePayment, note: string) => Promise<void>;
 }) {
   const [collapsed, setCollapsed] = useState(true);
+  const [linking, setLinking] = useState<string | null>(null);
+  const [noting, setNoting] = useState<string | null>(null);
+  const [note, setNote] = useState("");
+
+  // Per-receipt Square match (card receipts only)
+  const payAmt = new Map<string, number>();
+  Object.values(squareByDate).forEach((d) =>
+    (d.payments || []).forEach((p) => payAmt.set(p.id, p.amount)),
+  );
+  const matchOf = new Map<
+    string,
+    {
+      ok: boolean;
+      square: number;
+      cards: number;
+      off: boolean;
+      how: string;
+      wrongAuth?: { typed: string; correct: string };
+      r: MatchedReceipt;
+    }
+  >();
+  if (recon) {
+    recon.matched
+      .filter((m) => m.dateKey === day.dateKey)
+      .forEach((m) => {
+        const ids = (m.squarePaymentId || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const sq = ids.reduce((s, id) => s + (payAmt.get(id) || 0), 0);
+        matchOf.set(m.receiptNo, {
+          ok: true,
+          square: sq,
+          cards: ids.length,
+          off: Math.abs(sq - m.amount) >= 0.02,
+          how:
+            (m.matchedBy === "reference"
+              ? "Matched by auth code"
+              : m.matchedBy === "amount"
+                ? "Matched by amount"
+                : "Linked by staff") + (m.note ? ` · ${m.note}` : ""),
+          wrongAuth: m.wrongAuth,
+          r: m,
+        });
+      });
+    recon.unmatchedCSV
+      .filter((m) => m.dateKey === day.dateKey)
+      .forEach((m) =>
+        matchOf.set(m.receiptNo, {
+          ok: false,
+          square: 0,
+          cards: 0,
+          off: false,
+          how: "",
+          r: m,
+        }),
+      );
+  }
+  const notInSquare = [...matchOf.values()].filter((m) => !m.ok).length;
+  const amountOff = [...matchOf.values()].filter((m) => m.ok && m.off).length;
+  const wrongAuth = [...matchOf.values()].filter((m) => m.wrongAuth).length;
+  const extraSquare = recon
+    ? recon.unmatchedSquare.filter((sp) => toCST(sp.createdAt) === day.dateKey)
+    : [];
+  const reconPill = recon ? (
+    notInSquare || extraSquare.length || amountOff || wrongAuth ? (
+      <span className="text-xs px-1.5 py-0.5 bg-red-100 text-red-700 rounded font-semibold">
+        ⚠{" "}
+        {[
+          notInSquare ? `${notInSquare} not in Square` : "",
+          extraSquare.length
+            ? `${extraSquare.length} in Square, no receipt`
+            : "",
+          amountOff ? `${amountOff} amount differs` : "",
+          wrongAuth ? `${wrongAuth} wrong auth #` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+      </span>
+    ) : matchOf.size > 0 ? (
+      <span className="text-xs px-1.5 py-0.5 bg-green-100 text-green-700 rounded">
+        ✓ all {matchOf.size} cards in Square
+      </span>
+    ) : null
+  ) : null;
   const csvCCTotal = day.byMethod["Credit Card"] || 0;
   const allCsvReceipts = allDays.flatMap((d) =>
     d.receipts.filter((r) => r.methods.includes("Credit Card") && !r.isVoided),
@@ -2062,7 +2375,7 @@ function DayBlock({
           <span className="text-sm text-gray-400">
             {day.receipts.length} receipt{day.receipts.length !== 1 ? "s" : ""}
           </span>
-          {statusPill}
+          {reconPill ?? statusPill}
           <div className="flex flex-wrap gap-1 ml-1">
             {Object.entries(day.byMethod)
               .filter(([, v]) => v > 0)
@@ -2090,12 +2403,101 @@ function DayBlock({
       {!collapsed && (
         <>
           <div className="space-y-2 mb-3">
-            {day.receipts.map((r) => (
-              <ReceiptCard
-                key={r._id ?? `${r.receiptNo}_${r.custId}`}
-                receipt={r}
-                onSave={onSaveReceipt}
-              />
+            {day.receipts.map((r) => {
+              const m = matchOf.get(r.receiptNo);
+              return (
+                <div key={r._id ?? `${r.receiptNo}_${r.custId}`}>
+                  <ReceiptCard
+                    receipt={r}
+                    onSave={onSaveReceipt}
+                    match={m}
+                    onLink={() =>
+                      setLinking(linking === r.receiptNo ? null : r.receiptNo)
+                    }
+                  />
+                  {m && !m.ok && linking === r.receiptNo && recon && (
+                    <div className="mt-1">
+                      <LinkPicker
+                        receipt={m.r}
+                        pool={recon.unmatchedSquare}
+                        onCancel={() => setLinking(null)}
+                        onSave={async (ids) => {
+                          await onLink(m.r, ids);
+                          setLinking(null);
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {/* Paid in Square, but no Matrix receipt */}
+            {extraSquare.map((sp) => (
+              <div
+                key={sp.id}
+                className="border border-orange-300 bg-orange-50 rounded-lg px-4 py-2.5 text-sm"
+              >
+                <div className="flex items-center gap-3">
+                  <span className="text-xs text-orange-500 font-mono w-12 flex-shrink-0">
+                    —
+                  </span>
+                  <span className="flex-1 min-w-0 text-orange-800">
+                    <b>Paid in Square, no Matrix receipt</b>
+                    <span className="block text-xs text-orange-700">
+                      Was the bill paid in the company and Matrix?
+                    </span>
+                  </span>
+                  <button
+                    onClick={() => {
+                      setNoting(noting === sp.id ? null : sp.id);
+                      setNote("");
+                    }}
+                    className="text-xs px-2 py-0.5 rounded border border-orange-300 text-orange-700 bg-white hover:bg-orange-100 flex-shrink-0"
+                  >
+                    Not an issue
+                  </button>
+                  <span className="text-xs text-gray-400 w-16 text-right flex-shrink-0">
+                    {new Date(sp.createdAt).toLocaleTimeString("en-US", {
+                      timeZone: "America/Chicago",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                      second: "2-digit",
+                    })}
+                  </span>
+                  <span className="font-semibold w-24 text-right flex-shrink-0 text-orange-800">
+                    {fmt(sp.amount)}
+                  </span>
+                  <span className="w-[22px] flex-shrink-0" />
+                </div>
+                {noting === sp.id && (
+                  <div className="mt-2 flex gap-2">
+                    <input
+                      autoFocus
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                      onKeyDown={async (e) => {
+                        if (e.key === "Enter" && note.trim()) {
+                          await onIgnore(sp, note.trim());
+                          setNoting(null);
+                        }
+                      }}
+                      placeholder="Why? e.g. refunded, receipt made next day #…"
+                      className="flex-1 text-xs border border-gray-300 rounded px-2 py-1 bg-white"
+                    />
+                    <button
+                      disabled={!note.trim()}
+                      onClick={async () => {
+                        await onIgnore(sp, note.trim());
+                        setNoting(null);
+                      }}
+                      className="text-xs px-3 py-1 rounded bg-gray-800 text-white disabled:opacity-40"
+                    >
+                      Save
+                    </button>
+                  </div>
+                )}
+              </div>
             ))}
           </div>
           <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 flex flex-wrap items-center gap-4 text-sm mb-2">
@@ -2123,19 +2525,6 @@ function DayBlock({
                 </div>
               ))}
           </div>
-          {csvCCTotal > 0 && (
-            <SquarePanel
-              dateKey={day.dateKey}
-              csvCCTotal={csvCCTotal}
-              squareDay={squareByDate[day.dateKey]}
-              payouts={squarePayouts}
-              csvReceipts={day.receipts.filter(
-                (r) => r.methods.includes("Credit Card") && !r.isVoided,
-              )}
-              allCsvReceipts={allCsvReceipts}
-              squareByDate={squareByDate}
-            />
-          )}
         </>
       )}
     </div>
@@ -3972,19 +4361,6 @@ export default function AccountingPage() {
                   }}
                 />
 
-                {/* Global recon */}
-                {globalRecon && (
-                  <GlobalReconPanel
-                    recon={globalRecon}
-                    manualMatches={manualMatches}
-                    onLink={linkPayments}
-                    onUnlink={unlinkPayments}
-                    ignored={ignored}
-                    onIgnore={ignorePayment}
-                    onUnignore={unignorePayment}
-                  />
-                )}
-
                 {/* Carrier Commissions (from Plaid) */}
                 {plaidTransactions.length > 0 && (
                   <CarrierCommissions
@@ -3997,33 +4373,13 @@ export default function AccountingPage() {
                   />
                 )}
 
-                {/* Carrier ACH sweeps vs receipts */}
-                {plaidTransactions.length > 0 && (
-                  <CarrierSweeps
-                    days={days}
-                    plaidTransactions={plaidTransactions}
-                    monthKey={monthKey}
-                  />
-                )}
-
-                {/* Daily Settlement Ledger */}
-                {squarePayouts.length > 0 && (
-                  <DailySettlementTable
-                    days={days}
-                    squareByDate={squareByDate}
-                    squarePayouts={squarePayouts}
-                    sentPayouts={squarePendingPayouts}
-                    plaidTransactions={plaidTransactions}
-                    monthKey={monthKey}
-                  />
-                )}
-
                 {/* Calendar */}
                 <MonthCalendar
                   days={days}
                   squareByDate={squareByDate}
                   selectedDate={selectedDate}
                   onSelectDay={setSelectedDate}
+                  recon={globalRecon}
                 />
 
                 {/* Day filter indicator */}
@@ -4050,6 +4406,9 @@ export default function AccountingPage() {
                     squareByDate={squareByDate}
                     squarePayouts={squarePayouts}
                     allDays={days}
+                    recon={globalRecon}
+                    onLink={linkPayments}
+                    onIgnore={ignorePayment}
                   />
                 ))}
               </>

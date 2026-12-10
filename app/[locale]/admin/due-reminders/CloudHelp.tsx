@@ -52,6 +52,8 @@ interface LiveState {
   control?: string | null;
   url: string;
   screenshot: string;
+  site?: string;
+  notes?: { note: string; near: string }[];
 }
 
 // Keys passed straight to the cloud browser (everything else printable is typed)
@@ -103,6 +105,8 @@ function Screen({
   const [boxNote, setBoxNote] = useState("");
   const [tip, setTip] = useState("");
   const [saved, setSaved] = useState("");
+  const [liveTip, setLiveTip] = useState(""); // a tip while the AI works, no Take control
+  const [sending, setSending] = useState(false);
 
   const imgRef = useRef<HTMLImageElement>(null);
   const screenRef = useRef<HTMLDivElement>(null);
@@ -146,6 +150,97 @@ function Screen({
       setError(e instanceof Error ? e.message : "Couldn't send");
     }
   };
+
+  // A tip while the AI works: saved for this site (every screen) and acted on right away
+  const sendLiveTip = async () => {
+    const t = liveTip.trim();
+    if (!t || !live) return;
+    setSending(true);
+    setError("");
+    try {
+      const res = await fetch("/api/due-reminders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "live_tip",
+          computer: live.computer,
+          text: t,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok)
+        throw new Error(data.detail || data.error || "Couldn't send");
+      setLiveTip("");
+      setSaved(t);
+      setTimeout(() => setSaved(""), 5000);
+      setTimeout(load, 400);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Couldn't send");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  // Forget a wrong tip / mark for this site
+  const forget = async (n: { note: string; near: string }) => {
+    if (
+      !live?.site ||
+      !confirm(`Forget this tip for ${live.site}?\n\n${n.note}`)
+    )
+      return;
+    try {
+      const res = await fetch("/api/due-reminders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "hint_delete",
+          site: live.site,
+          note: n.note,
+          near: n.near,
+        }),
+      });
+      if (!res.ok) throw new Error("Couldn't forget it");
+      setTimeout(load, 300);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Couldn't forget it");
+    }
+  };
+
+  // What the AI knows about the site on screen, each with a ✕ to forget it
+  const notesBox =
+    live?.notes && live.notes.length > 0 ? (
+      <div className="mt-2 bg-white border border-gray-200 rounded-lg px-3 py-2">
+        <p className="text-[11px] font-semibold text-gray-500 mb-1">
+          What the AI knows about {live.site}
+        </p>
+        <ul className="space-y-0.5">
+          {live.notes.map((n, i) => (
+            <li
+              key={i}
+              className="flex items-start gap-2 text-xs text-gray-700"
+            >
+              <Lightbulb className="w-3 h-3 text-amber-500 mt-0.5 flex-shrink-0" />
+              <span className="flex-1 min-w-0">
+                {n.note}
+                {n.near && (
+                  <span className="text-gray-400">
+                    {" "}
+                    · marked near “{n.near.slice(0, 70)}”
+                  </span>
+                )}
+              </span>
+              <button
+                onClick={() => forget(n)}
+                title="Forget this tip"
+                className="text-gray-300 hover:text-red-600 flex-shrink-0"
+              >
+                ✕
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+    ) : null;
 
   // One action to the cloud browser. Sent one after another so order is kept.
   const act = useCallback(
@@ -427,6 +522,36 @@ function Screen({
             Take control
           </button>
         </div>
+        <div className="mt-2 flex gap-2">
+          <div className="relative flex-1">
+            <Lightbulb className="absolute left-2.5 top-1/2 -translate-y-1/2 w-4 h-4 text-amber-500" />
+            <input
+              value={liveTip}
+              onChange={(e) => setLiveTip(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && sendLiveTip()}
+              placeholder="Tell the AI while it works, e.g. open the Payments tab for the next due date"
+              className="w-full pl-8 pr-3 py-2 text-sm border border-gray-300 rounded-lg bg-white"
+            />
+          </div>
+          <button
+            onClick={sendLiveTip}
+            disabled={!liveTip.trim() || sending}
+            className="px-3 py-2 text-sm font-semibold rounded-lg bg-amber-500 text-white disabled:opacity-40"
+          >
+            {sending ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              "Send tip"
+            )}
+          </button>
+        </div>
+        {saved && (
+          <p className="text-xs text-green-700 mt-1">
+            ✓ Sent: “{saved}”. The AI acts on it at its next step and remembers
+            it for {live.site || "this site"}.
+          </p>
+        )}
+        {notesBox}
         {error && <p className="text-sm text-red-600 mt-2">{error}</p>}
       </div>
     );
@@ -673,6 +798,7 @@ function Screen({
           uses it now and on every future check.
         </p>
       )}
+      {notesBox}
 
       <p className="text-[11px] text-gray-500 mt-1 truncate">
         {req.title ? `${req.title} · ` : ""}

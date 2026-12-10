@@ -73,7 +73,7 @@ export async function POST(req: NextRequest) {
       { error: "OFFICE_CAPTURE_KEY not set" },
       { status: 500 },
     );
-  const { id, action, by, host, code, act, control, date, undo, computer } = await req
+  const { id, action, by, host, code, act, control, date, undo, computer, text, site, note, near } = await req
     .json()
     .catch(() => ({}));
 
@@ -97,6 +97,31 @@ export async function POST(req: NextRequest) {
       method: "POST",
       headers: { "X-Office-Key": KEY, "Content-Type": "application/json" },
       body: JSON.stringify({ control, computer: String(computer || "") }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return NextResponse.json(data, { status: res.status });
+  }
+
+  // A tip typed under a running screen (no Take control): saved for the site, acted on now
+  if (action === "live_tip") {
+    if (!String(text || "").trim())
+      return NextResponse.json({ error: "Type a tip" }, { status: 400 });
+    const res = await fetch(`${ASTRAL}/reminders/live/tip`, {
+      method: "POST",
+      headers: { "X-Office-Key": KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ computer: String(computer || ""), text: String(text).slice(0, 200) }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return NextResponse.json(data, { status: res.status });
+  }
+
+  // Forget a wrong tip / mark for a site
+  if (action === "hint_delete") {
+    if (!site) return NextResponse.json({ error: "Bad request" }, { status: 400 });
+    const res = await fetch(`${ASTRAL}/reminders/hint/delete`, {
+      method: "POST",
+      headers: { "X-Office-Key": KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ site: String(site), note: String(note || ""), near: String(near || "") }),
     });
     const data = await res.json().catch(() => ({}));
     return NextResponse.json(data, { status: res.status });
