@@ -62,6 +62,46 @@ export default function BankConnectPage() {
     newestImported: string | null;
   } | null>(null);
 
+  // Every loaded bank transaction as a CSV (all months), for checking carrier drafts
+  const downloadCsv = () => {
+    const esc = (v: any) => {
+      const s = v == null ? "" : String(v);
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const rows = [...transactions].sort((a, b) =>
+      String(a.date).localeCompare(String(b.date)),
+    );
+    const head = [
+      "Date",
+      "Description",
+      "Merchant",
+      "Amount (+ = out)",
+      "Pending",
+      "Category",
+      "Transaction ID",
+    ];
+    const lines = rows.map((t) =>
+      [
+        t.date,
+        t.name,
+        t.merchant_name,
+        t.amount,
+        t.pending ? "yes" : "",
+        (t.category || []).join(" > "),
+        t.transaction_id,
+      ]
+        .map(esc)
+        .join(","),
+    );
+    const csv = [head.join(","), ...lines].join("\n");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `bank_${rows[0]?.date || ""}_to_${rows[rows.length - 1]?.date || ""}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleChaseCsvImport = async (file: File) => {
     setImportingCsv(true);
     setImportResult(null);
@@ -303,6 +343,14 @@ export default function BankConnectPage() {
                   className="px-3 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 text-sm font-medium"
                 >
                   {tokenLoading ? "Loading…" : "Reconnect"}
+                </button>
+                <button
+                  onClick={downloadCsv}
+                  disabled={!transactions.length}
+                  title={`Download all ${transactions.length} loaded transactions`}
+                  className="px-3 py-2 bg-gray-800 text-white rounded-lg hover:bg-gray-900 disabled:opacity-50 text-sm font-medium"
+                >
+                  Download CSV
                 </button>
                 <label
                   className={`px-3 py-2 rounded-lg text-sm font-medium cursor-pointer flex items-center gap-1.5 ${

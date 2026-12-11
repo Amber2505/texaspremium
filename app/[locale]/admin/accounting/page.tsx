@@ -728,6 +728,496 @@ function buildGlobalReconciliation(
 
 // ─── Badge ────────────────────────────────────────────────────────────────────
 
+// ─── Carrier check: did the company draft (or charge) the premium we collected? ──────────
+// Bank name → the Matrix company it pays for. One draft can cover several receipts and days
+// (Fri + Sat + Sun together); amounts are the full premium, to the cent.
+type CarrierRule = {
+  name: string;
+  bank: RegExp;
+  co: RegExp;
+  byName?: boolean;
+  byPolicy?: boolean;
+  wait?: number;
+};
+const CARRIER_RULES: CarrierRule[] = [
+  { name: "Trexis", bank: /TREXIS INSURANCE/i, co: /trexis/i, byName: true },
+  { name: "United", bank: /UAIS TX/i, co: /united auto/i },
+  {
+    name: "Connect",
+    bank: /Connect MGA \(TX\)|Reliant General/i,
+    co: /connect mga/i,
+  },
+  { name: "Apollo", bank: /Apollo Managing/i, co: /apollo/i },
+  {
+    name: "Excellent",
+    bank: /EXC?E?LL?ENT INSURAN/i,
+    co: /excellent|ignition/i,
+  },
+  { name: "Artesia", bank: /Artesia Underwri/i, co: /artesia/i },
+  { name: "Quantum", bank: /Quantum Alliance/i, co: /quantum/i },
+  { name: "Alinsco", bank: /ALINSCO/i, co: /alinsco/i },
+  { name: "Gainsco", bank: /GAINSCO/i, co: /gainsco/i },
+  {
+    name: "Progressive",
+    bank: /PROG COUNTY MUT|PROGRESSIVE INS (OH|\d)/i,
+    co: /progressive/i,
+    wait: 3,
+  },
+  { name: "Kemper", bank: /Kemper Auto/i, co: /kemper/i, byName: true },
+  { name: "Falcon", bank: /FALCON INSUR CO\b/i, co: /falcon/i },
+  {
+    name: "Hallmark",
+    bank: /AMERICANHALLMARK|HCM INSURANCE/i,
+    co: /hallmark/i,
+  },
+  {
+    name: "National General",
+    bank: /NATIONAL GENERAL/i,
+    co: /national general/i,
+  },
+  { name: "Commonwealth", bank: /COMMONWEAL/i, co: /commonwealth/i },
+  {
+    name: "Venture",
+    bank: /VENTURE GENERAL|OLD AMERICAN COU\s+ORIG ID:\w?750728676/i,
+    co: /venture/i,
+  },
+  { name: "Hillco", bank: /HILLCO/i, co: /hillco/i },
+  { name: "Wellington", bank: /WELLINGTON/i, co: /wellington/i },
+  { name: "THREE", bank: /THREE INSURANCE/i, co: /three by/i, wait: 3 },
+  { name: "Southern General", bank: /SGA-Auto/i, co: /southern general/i },
+  { name: "Trinity", bank: /\bTRINITY\b/i, co: /trinity/i },
+  { name: "Propeller", bank: /PROPELLER SURETY/i, co: /propeller/i, wait: 3 },
+  { name: "Sycamore", bank: /SYCAMORE SPECIALTY/i, co: /sycamore/i, wait: 3 },
+  { name: "Entegra", bank: /Entegra General/i, co: /entegra/i, byName: true },
+  { name: "Acacia", bank: /ACACIA/i, co: /acacia/i },
+  {
+    name: "Next",
+    bank: /NEXT INSUR/i,
+    co: /next insurance|ergo next/i,
+    wait: 3,
+  },
+  { name: "Loop", bank: /LOOP INSURANCE(?! S)/i, co: /loop/i, wait: 3 },
+  { name: "Safeway", bank: /safeway/i, co: /safeway/i, wait: 3 },
+  {
+    name: "BlueFire",
+    bank: /Home State Count/i,
+    co: /bluefire/i,
+    byPolicy: true,
+  },
+  { name: "AssuranceAmerica", bank: /\bIMIC\b/i, co: /assuranceamerica/i },
+  {
+    name: "Noble",
+    bank: /NOBLE|NOBEL|OLD AMERICAN COU\s+ORIG ID:\w?883564050/i,
+    co: /nob(le|el)/i,
+  },
+];
+// Money the carrier sends us (commission, payroll), never a premium draft
+const NOT_PREMIUM =
+  /commis|comm\b|txcomm|agycomm|com ?sec|payroll|monthly eft|acctverify|cons pay|desc date:comms|ach pmt|upload sec|reversal/i;
+
+type CarrierMatch = {
+  carrier: string;
+  status: "charged" | "waiting" | "missing" | "unknown" | "fee" | "verified";
+  date?: string; // bank date of the draft
+  amount?: number; // the whole draft
+  count?: number; // receipts in that draft
+  days?: string[]; // receipt days the draft covers
+  waitedDays?: number;
+  wait?: number;
+  returned?: string; // date of a draft that came back unpaid
+  pending?: boolean; // the bank still shows the charge as pending
+  note?: string; // staff note when marked verified
+  verifiedId?: string;
+};
+
+function bizDaysBetween(a: string, b: string) {
+  // Mon–Fri days after a, up to and including b
+  let n = 0;
+  const d = new Date(a + "T12:00:00");
+  const end = new Date(b + "T12:00:00");
+  while (d < end) {
+    d.setDate(d.getDate() + 1);
+    const w = d.getDay();
+    if (w !== 0 && w !== 6) n++;
+  }
+  return n;
+}
+
+function buildCarrierChecks(
+  days: DaySummary[],
+  plaid: any[],
+): Map<string, CarrierMatch[]> {
+  const out = new Map<string, CarrierMatch[]>();
+  if (!plaid.length) return out; // bank not loaded yet: show nothing rather than "not charged"
+  const cents = (n: number) => Math.round(n * 100);
+  const lastBank = plaid.reduce(
+    (m: string, t: any) => (t.date > m ? t.date : m),
+    "",
+  );
+  const ref = lastBank || new Date().toISOString().slice(0, 10);
+
+  for (const rule of CARRIER_RULES) {
+    // What we collected for this carrier: one item per policy line (premium only, not our
+    // fees). Two lines on one receipt can be drafted separately (Next: GL and Tools)
+    type Item = {
+      key: string;
+      dateKey: string;
+      amount: number;
+      customer: string;
+      policy: string;
+      done?: CarrierMatch;
+    };
+    const items: Item[] = [];
+    days.forEach((d) =>
+      d.receipts.forEach((r) => {
+        if (r.isVoided) return;
+        r.rows.forEach((row) => {
+          if (!rule.co.test(row.company)) return;
+          const amt = cents(row.premium);
+          if (amt < 100) return; // $0.01 account checks and refunds aren't drafted
+          items.push({
+            key: `${r.receiptNo}_${r.dateKey}`,
+            dateKey: r.dateKey,
+            amount: amt,
+            customer: r.customer || "",
+            policy: row.policyNo || "",
+          });
+        });
+      }),
+    );
+    if (!items.length) continue;
+    items.sort((a, b) => a.dateKey.localeCompare(b.dateKey));
+
+    // The carrier's drafts in the bank (Plaid: positive = money out), and its refunds
+    const matching = plaid.filter(
+      (t: any) =>
+        rule.bank.test(t.name || "") && !NOT_PREMIUM.test(t.name || ""),
+    );
+    // Pending charges count too (debit card charges stay pending a day or two),
+    // unless the settled copy is already there (same amount within 5 days)
+    const txs = matching.filter(
+      (t: any) =>
+        !t.pending ||
+        !matching.some(
+          (s: any) =>
+            !s.pending &&
+            Math.round(s.amount * 100) === Math.round(t.amount * 100) &&
+            Math.abs(
+              new Date(s.date + "T12:00:00").getTime() -
+                new Date(t.date + "T12:00:00").getTime(),
+            ) <=
+              5 * 86400000,
+        ),
+    );
+    const allDrafts = txs
+      .filter((t: any) => t.amount > 0)
+      .sort((a: any, b: any) => a.date.localeCompare(b.date));
+    const allCredits = txs.filter((t: any) => t.amount < 0);
+    // A draft that came back (same amount returned within 5 days) did NOT pay the policy
+    const dayDiff = (a: string, b: string) =>
+      Math.abs(
+        new Date(a + "T12:00:00").getTime() -
+          new Date(b + "T12:00:00").getTime(),
+      ) / 86400000;
+    const usedCredit = new Set<any>();
+    const returned: any[] = [];
+    allDrafts.forEach((d: any) => {
+      const c = allCredits.find(
+        (c: any) =>
+          !usedCredit.has(c) &&
+          cents(-c.amount) === cents(d.amount) &&
+          dayDiff(c.date, d.date) <= 5,
+      );
+      if (c) {
+        usedCredit.add(c);
+        returned.push(d);
+      }
+    });
+    const drafts = allDrafts.filter((d: any) => !returned.includes(d));
+    const credits = allCredits.filter((c: any) => !usedCredit.has(c));
+
+    const take = (picked: Item[], t: any) => {
+      const ds = [...new Set(picked.map((p) => p.dateKey))].sort();
+      const m: CarrierMatch = {
+        carrier: rule.name,
+        status: "charged",
+        date: t.date,
+        amount: t.amount,
+        count: picked.length,
+        days: ds,
+        pending: !!t.pending,
+      };
+      picked.forEach((p) => (p.done = m));
+    };
+
+    for (const t of drafts) {
+      const name = String(t.name || "").toUpperCase();
+      const lo = new Date(t.date + "T12:00:00");
+      lo.setDate(lo.getDate() - 14);
+      const from = lo.toISOString().slice(0, 10);
+      const pool = items.filter(
+        (i) => !i.done && i.dateKey <= t.date && i.dateKey >= from,
+      );
+      // A draft that names the customer can come before the receipt was entered in Matrix
+      const late = new Date(t.date + "T12:00:00");
+      late.setDate(late.getDate() + 4);
+      const lateTo = late.toISOString().slice(0, 10);
+      const near = items.filter(
+        (i) => !i.done && i.dateKey <= lateTo && i.dateKey >= from,
+      );
+      if (!near.length) continue;
+      // The draft, or the draft less a refund the same day (Safeway: charge, then refund part)
+      const targets = [
+        cents(t.amount),
+        ...credits
+          .filter((c: any) => c.date === t.date)
+          .map((c: any) => cents(t.amount + c.amount)),
+      ];
+      const hit = (sum: number) => targets.some((x) => Math.abs(x - sum) <= 1);
+
+      // 1) Drafts that name the customer (Trexis, Kemper, Entegra) or the policy (BlueFire)
+      const named = near.filter(
+        (i) =>
+          (rule.byPolicy &&
+            i.policy &&
+            i.policy
+              .split(" ")
+              .some(
+                (p) => p && name.includes(p.replace(/-0+$/, "").toUpperCase()),
+              )) ||
+          (rule.byName &&
+            i.customer
+              .toUpperCase()
+              .split(/\s+/)
+              .filter((w) => w.length >= 4)
+              .some((w) => name.includes(w))),
+      );
+      if (named.length) {
+        const one = named.find((i) => hit(i.amount));
+        if (one) {
+          take([one], t);
+          continue;
+        }
+        if (hit(named.reduce((s, i) => s + i.amount, 0))) {
+          take(named, t);
+          continue;
+        }
+      }
+      if (!pool.length) continue;
+      // 2) One receipt for exactly that amount (the oldest)
+      const one = pool.find((i) => hit(i.amount));
+      if (one) {
+        take([one], t);
+        continue;
+      }
+      // 3) Whole days in a row (Fri + Sat + Sun together)
+      const dayKeys = [...new Set(pool.map((i) => i.dateKey))];
+      let done = false;
+      for (let a = 0; a < dayKeys.length && !done; a++) {
+        let sum = 0;
+        for (let b = a; b < dayKeys.length && b < a + 7; b++) {
+          sum += pool
+            .filter((i) => i.dateKey === dayKeys[b])
+            .reduce((s, i) => s + i.amount, 0);
+          if (hit(sum)) {
+            take(
+              pool.filter(
+                (i) => i.dateKey >= dayKeys[a] && i.dateKey <= dayKeys[b],
+              ),
+              t,
+            );
+            done = true;
+            break;
+          }
+        }
+      }
+      if (done) continue;
+      // 4) Any few receipts that add up exactly (oldest first)
+      const cand = pool.slice(0, 24);
+      const picked: Item[] = [];
+      let found: Item[] | null = null;
+      const dfs = (k: number, sum: number) => {
+        if (found) return;
+        if (picked.length >= 2 && hit(sum)) {
+          found = [...picked];
+          return;
+        }
+        if (
+          k >= cand.length ||
+          picked.length >= 6 ||
+          sum > Math.max(...targets) + 1
+        )
+          return;
+        picked.push(cand[k]);
+        dfs(k + 1, sum + cand[k].amount);
+        picked.pop();
+        dfs(k + 1, sum);
+      };
+      dfs(0, 0);
+      if (found) take(found, t);
+    }
+
+    // One answer per receipt and carrier: charged only when every line was charged
+    const byKey = new Map<string, Item[]>();
+    items.forEach((i) => byKey.set(i.key, [...(byKey.get(i.key) || []), i]));
+    byKey.forEach((list, key) => {
+      const wait = rule.wait ?? 5;
+      const waited = bizDaysBetween(list[0].dateKey, ref);
+      const open = list.filter((i) => !i.done);
+      let m: CarrierMatch;
+      if (!open.length) {
+        const ms = list.map((i) => i.done!);
+        m =
+          ms.length === 1
+            ? ms[0]
+            : {
+                carrier: rule.name,
+                status: "charged",
+                date: ms
+                  .map((x) => x.date!)
+                  .sort()
+                  .slice(-1)[0],
+                amount: ms.reduce((s, x) => s + (x.amount || 0), 0),
+                count: ms.reduce((s, x) => s + (x.count || 0), 0),
+                days: [...new Set(ms.flatMap((x) => x.days || []))].sort(),
+              };
+      } else {
+        const openSum = open.reduce((s, i) => s + i.amount, 0);
+        const back = returned.find(
+          (d: any) =>
+            d.date >= list[0].dateKey &&
+            open.some(
+              (i) =>
+                i.amount === cents(d.amount) || openSum === cents(d.amount),
+            ),
+        );
+        m = back
+          ? {
+              carrier: rule.name,
+              status: "missing",
+              returned: back.date,
+              amount: back.amount,
+              waitedDays: waited,
+              wait,
+            }
+          : {
+              carrier: rule.name,
+              status: waited <= wait ? "waiting" : "missing",
+              waitedDays: waited,
+              wait,
+            };
+      }
+      out.set(key, [...(out.get(key) || []), m]);
+    });
+  }
+
+  // Nothing is skipped silently: a premium for a company we have no bank rule for is flagged,
+  // and a receipt with no premium at all (our fee only) says so
+  days.forEach((d) =>
+    d.receipts.forEach((r) => {
+      if (r.isVoided) return;
+      const key = `${r.receiptNo}_${r.dateKey}`;
+      const prem = r.rows.filter((row) => cents(row.premium) >= 100);
+      const unknown = [
+        ...new Set(
+          prem
+            .filter((row) => !CARRIER_RULES.some((x) => x.co.test(row.company)))
+            .map((row) => row.company.trim() || "No company"),
+        ),
+      ];
+      const extra: CarrierMatch[] = unknown.map((c) => ({
+        carrier: c,
+        status: "unknown",
+      }));
+      if (!prem.length) extra.push({ carrier: "Fee only", status: "fee" });
+      if (extra.length) out.set(key, [...(out.get(key) || []), ...extra]);
+    }),
+  );
+  return out;
+}
+
+const shortDay = (k: string) =>
+  new Date(k + "T12:00:00")
+    .toLocaleDateString("en-US", {
+      weekday: "short",
+      month: "numeric",
+      day: "numeric",
+    })
+    .replace(",", "");
+const weekday = (k: string) =>
+  new Date(k + "T12:00:00").toLocaleDateString("en-US", { weekday: "short" });
+
+function CarrierPill({ m }: { m: CarrierMatch }) {
+  if (m.status === "verified")
+    return (
+      <span
+        title={`Checked by staff: ${m.note}`}
+        className="text-xs px-2 py-0.5 rounded flex-shrink-0 bg-blue-50 text-blue-700 max-w-[220px] truncate"
+      >
+        ✓ {m.carrier} verified
+      </span>
+    );
+  if (m.status === "fee")
+    return (
+      <span
+        title="No premium on this receipt (agency fee only), so no carrier draft is expected"
+        className="text-xs px-2 py-0.5 rounded flex-shrink-0 bg-gray-100 text-gray-500"
+      >
+        Fee only · no carrier
+      </span>
+    );
+  if (m.status === "unknown")
+    return (
+      <span
+        title={`"${m.carrier}" isn't in the carrier list, so its bank draft can't be checked. Check it in the company's system, and send its bank line so it can be added.`}
+        className="text-xs px-2 py-0.5 rounded flex-shrink-0 bg-amber-100 text-amber-800 font-semibold max-w-[220px] truncate"
+      >
+        ? {m.carrier} · can&apos;t check
+      </span>
+    );
+  if (m.status === "charged") {
+    const grouped = (m.days?.length || 0) > 1;
+    const span = grouped
+      ? `${weekday(m.days![0])}–${weekday(m.days![m.days!.length - 1])}`
+      : "";
+    return (
+      <span
+        title={
+          `${m.carrier} drafted ${fmt(m.amount || 0)} on ${shortDay(m.date!)} for ${m.count} receipt${m.count === 1 ? "" : "s"}` +
+          (grouped ? ` from ${m.days!.map(shortDay).join(", ")}` : "")
+        }
+        className="text-xs px-2 py-0.5 rounded flex-shrink-0 bg-green-50 text-green-700"
+      >
+        ✓ {m.carrier} {shortDay(m.date!)}
+        {m.pending ? " · pending" : ""}
+        {grouped ? ` · ${span}` : ""}
+      </span>
+    );
+  }
+  if (m.status === "waiting")
+    return (
+      <span
+        title={`Not drafted yet. ${m.carrier} usually drafts within ${m.wait} business days.`}
+        className="text-xs px-2 py-0.5 rounded flex-shrink-0 bg-gray-100 text-gray-600"
+      >
+        ⏳ {m.carrier} · day {m.waitedDays} of {m.wait}
+      </span>
+    );
+  return (
+    <span
+      title={
+        m.returned
+          ? `${m.carrier} drafted ${fmt(m.amount || 0)} on ${shortDay(m.returned)} but it came back (returned). The policy may not be paid. Check it in the company's system.`
+          : `No draft from ${m.carrier} after ${m.waitedDays} business days. Was it paid in the company's system?`
+      }
+      className="text-xs px-2 py-0.5 rounded flex-shrink-0 bg-red-100 text-red-700 font-semibold"
+    >
+      ⚠ {m.carrier}{" "}
+      {m.returned ? `draft returned ${shortDay(m.returned)}` : "not charged"}
+    </span>
+  );
+}
+
 function Badge({ method }: { method: string }) {
   return (
     <span
@@ -745,6 +1235,9 @@ function ReceiptCard({
   onSave,
   match,
   onLink,
+  carrier,
+  onCarrierVerify,
+  onCarrierUndo,
 }: {
   receipt: Receipt;
   onSave: (id: string, rows: ReceiptRow[], notes: string) => Promise<void>;
@@ -757,8 +1250,18 @@ function ReceiptCard({
     wrongAuth?: { typed: string; correct: string };
   };
   onLink?: () => void;
+  carrier?: CarrierMatch[];
+  onCarrierVerify?: (carrier: string, note: string) => Promise<void>;
+  onCarrierUndo?: (id: string) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
+  const [verifyFor, setVerifyFor] = useState<string | null>(null);
+  const [verifyNote, setVerifyNote] = useState("");
+  const saveVerify = async () => {
+    if (!verifyFor || !verifyNote.trim() || !onCarrierVerify) return;
+    await onCarrierVerify(verifyFor, verifyNote.trim());
+    setVerifyFor(null);
+  };
   const [editing, setEditing] = useState(false);
   const [editRows, setEditRows] = useState<ReceiptRow[]>([]);
   const [editNotes, setEditNotes] = useState(receipt.notes || "");
@@ -867,6 +1370,40 @@ function ReceiptCard({
             ⚠ Wrong auth # {match.wrongAuth.typed} → {match.wrongAuth.correct}
           </span>
         )}
+        {!receipt.isVoided &&
+          (carrier || []).map((m) => (
+            <React.Fragment key={m.carrier}>
+              {m.status === "verified" ? (
+                <button
+                  onClick={() =>
+                    m.verifiedId &&
+                    confirm(
+                      `Undo "verified" for ${m.carrier}?\nNote: ${m.note}`,
+                    ) &&
+                    onCarrierUndo?.(m.verifiedId)
+                  }
+                  className="flex-shrink-0"
+                >
+                  <CarrierPill m={m} />
+                </button>
+              ) : (
+                <CarrierPill m={m} />
+              )}
+              {(m.status === "missing" || m.status === "unknown") &&
+                onCarrierVerify && (
+                  <button
+                    onClick={() => {
+                      setVerifyFor(verifyFor === m.carrier ? null : m.carrier);
+                      setVerifyNote("");
+                    }}
+                    title="Checked it in the company's system? Mark it verified with a note"
+                    className="text-xs px-2 py-0.5 rounded flex-shrink-0 border border-gray-300 text-gray-600 bg-white hover:bg-gray-50"
+                  >
+                    Verify
+                  </button>
+                )}
+            </React.Fragment>
+          ))}
         <div className="flex gap-1 flex-shrink-0">
           {receipt.methods.map((m) => (
             <Badge key={m} method={m} />
@@ -911,6 +1448,31 @@ function ReceiptCard({
           </div>
         )}
       </div>
+      {verifyFor && (
+        <div className="px-4 pb-2.5 flex gap-2">
+          <input
+            autoFocus
+            value={verifyNote}
+            onChange={(e) => setVerifyNote(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && saveVerify()}
+            placeholder={`${verifyFor}: what did you check? e.g. paid in portal 12/10, conf #…`}
+            className="flex-1 text-xs border border-gray-300 rounded px-2 py-1 bg-white"
+          />
+          <button
+            disabled={!verifyNote.trim()}
+            onClick={saveVerify}
+            className="text-xs px-3 py-1 rounded bg-gray-800 text-white disabled:opacity-40"
+          >
+            Save
+          </button>
+          <button
+            onClick={() => setVerifyFor(null)}
+            className="text-xs px-2 py-1 rounded border border-gray-200 text-gray-500"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
       {open && (
         <div className="border-t border-gray-100 overflow-x-auto">
           <table className="w-full text-xs">
@@ -2197,6 +2759,9 @@ function DayBlock({
   recon,
   onLink,
   onIgnore,
+  carrier,
+  onCarrierVerify,
+  onCarrierUndo,
 }: {
   day: DaySummary;
   onSaveReceipt: (
@@ -2210,6 +2775,13 @@ function DayBlock({
   recon: GlobalReconciliation | null;
   onLink: (r: MatchedReceipt, ids: string[]) => Promise<void>;
   onIgnore: (sp: UnmatchedSquarePayment, note: string) => Promise<void>;
+  carrier?: Map<string, CarrierMatch[]>;
+  onCarrierVerify?: (
+    r: Receipt,
+    carrier: string,
+    note: string,
+  ) => Promise<void>;
+  onCarrierUndo?: (id: string) => Promise<void>;
 }) {
   const [collapsed, setCollapsed] = useState(true);
   const [linking, setLinking] = useState<string | null>(null);
@@ -2297,6 +2869,33 @@ function DayBlock({
       </span>
     ) : null
   ) : null;
+  // Did each carrier draft what we collected for it?
+  const carrierAll = day.receipts
+    .filter((r) => !r.isVoided)
+    .flatMap((r) => carrier?.get(`${r.receiptNo}_${r.dateKey}`) || []);
+  const cMissing = carrierAll.filter((m) => m.status === "missing").length;
+  const cWaiting = carrierAll.filter((m) => m.status === "waiting").length;
+  const cCharged = carrierAll.filter(
+    (m) => m.status === "charged" || m.status === "verified",
+  ).length;
+  const cUnknown = carrierAll.filter((m) => m.status === "unknown").length;
+  const carrierPill = !carrierAll.length ? null : cMissing ? (
+    <span className="text-xs px-1.5 py-0.5 bg-red-100 text-red-700 rounded font-semibold">
+      ⚠ {cMissing} not charged by carrier
+    </span>
+  ) : cUnknown ? (
+    <span className="text-xs px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded font-semibold">
+      ? {cUnknown} carrier can&apos;t be checked
+    </span>
+  ) : cWaiting ? (
+    <span className="text-xs px-1.5 py-0.5 bg-gray-100 text-gray-600 rounded">
+      ⏳ {cWaiting} carrier waiting{cCharged ? ` · ${cCharged} charged` : ""}
+    </span>
+  ) : (
+    <span className="text-xs px-1.5 py-0.5 bg-green-100 text-green-700 rounded">
+      ✓ carriers charged {cCharged}
+    </span>
+  );
   const csvCCTotal = day.byMethod["Credit Card"] || 0;
   const allCsvReceipts = allDays.flatMap((d) =>
     d.receipts.filter((r) => r.methods.includes("Credit Card") && !r.isVoided),
@@ -2376,6 +2975,7 @@ function DayBlock({
             {day.receipts.length} receipt{day.receipts.length !== 1 ? "s" : ""}
           </span>
           {reconPill ?? statusPill}
+          {carrierPill}
           <div className="flex flex-wrap gap-1 ml-1">
             {Object.entries(day.byMethod)
               .filter(([, v]) => v > 0)
@@ -2411,6 +3011,11 @@ function DayBlock({
                     receipt={r}
                     onSave={onSaveReceipt}
                     match={m}
+                    carrier={carrier?.get(`${r.receiptNo}_${r.dateKey}`)}
+                    onCarrierVerify={
+                      onCarrierVerify && ((c, n) => onCarrierVerify(r, c, n))
+                    }
+                    onCarrierUndo={onCarrierUndo}
                     onLink={() =>
                       setLinking(linking === r.receiptNo ? null : r.receiptNo)
                     }
@@ -3354,6 +3959,12 @@ export default function AccountingPage() {
 
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [days, setDays] = useState<DaySummary[]>([]);
+  // Last month's receipts: early-month drafts pay for them (only used by the carrier check)
+  const [prevDays, setPrevDays] = useState<DaySummary[]>([]);
+  // Carrier checks staff marked verified (with a note)
+  const [carrierVerified, setCarrierVerified] = useState<
+    { _id: string; note: string }[]
+  >([]);
   const [loading, setLoading] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState("");
@@ -3384,6 +3995,34 @@ export default function AccountingPage() {
   const [cashPayroll, setCashPayroll] = useState<CashPayrollEntry[]>([]);
 
   const monthKey = getMonthKey(viewYear, viewMonth);
+  // Carrier drafts in the bank (Plaid) matched to what we collected for each carrier
+  const carrierChecks = React.useMemo(
+    () => buildCarrierChecks([...prevDays, ...days], plaidTransactions),
+    [prevDays, days, plaidTransactions],
+  );
+  // Apply staff verifications: a verified check stays verified unless the carrier is charged
+  const carrierShown = React.useMemo(() => {
+    const byId = new Map<string, { _id: string; note: string }>();
+    carrierVerified.forEach((v) => byId.set(v._id, v));
+    const out = new Map<string, CarrierMatch[]>();
+    carrierChecks.forEach((list, key) =>
+      out.set(
+        key,
+        list.map((m) => {
+          const v = byId.get(`${key}_${m.carrier}`);
+          return v && m.status !== "charged"
+            ? {
+                ...m,
+                status: "verified" as const,
+                note: v.note,
+                verifiedId: v._id,
+              }
+            : m;
+        }),
+      ),
+    );
+    return out;
+  }, [carrierChecks, carrierVerified]);
 
   useEffect(() => {
     const savedSession = localStorage.getItem("admin_session");
@@ -3412,6 +4051,7 @@ export default function AccountingPage() {
     loadManualMatches();
     loadIgnored();
     loadCashPayroll();
+    loadCarrierVerified();
     setSquareByDate({});
     setSquarePayouts([]);
     setGlobalRecon(null);
@@ -3498,6 +4138,46 @@ export default function AccountingPage() {
     await loadManualMatches();
   };
 
+  const loadCarrierVerified = async () => {
+    try {
+      const r = await fetch(
+        `/api/accounting/carrier-verified?month=${monthKey}`,
+        { cache: "no-store" },
+      );
+      if (r.ok) setCarrierVerified((await r.json()).verified || []);
+    } catch {
+      /* silent */
+    }
+  };
+
+  const verifyCarrier = async (r: Receipt, carrier: string, note: string) => {
+    const res = await fetch("/api/accounting/carrier-verified", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        receiptNo: r.receiptNo,
+        dateKey: r.dateKey,
+        customer: r.customer,
+        carrier,
+        note,
+      }),
+    });
+    if (!res.ok) {
+      alert(`Couldn't save (error ${res.status}).`);
+      return;
+    }
+    await loadCarrierVerified();
+  };
+
+  const unverifyCarrier = async (id: string) => {
+    await fetch("/api/accounting/carrier-verified", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    await loadCarrierVerified();
+  };
+
   const loadIgnored = async () => {
     try {
       const r = await fetch(`/api/accounting/ignored?month=${monthKey}`, {
@@ -3581,6 +4261,15 @@ export default function AccountingPage() {
       const res = await fetch(`/api/accounting/receipts?month=${monthKey}`);
       const receipts: Receipt[] = await res.json();
       setDays(groupIntoDays(receipts));
+      const [py, pm] = monthKey.split("-").map(Number);
+      const prevKey = getMonthKey(
+        pm === 1 ? py - 1 : py,
+        pm === 1 ? 11 : pm - 2,
+      );
+      fetch(`/api/accounting/receipts?month=${prevKey}`)
+        .then((r) => (r.ok ? r.json() : []))
+        .then((rs) => setPrevDays(groupIntoDays(Array.isArray(rs) ? rs : [])))
+        .catch(() => setPrevDays([]));
     } catch {
       /* silent */
     } finally {
@@ -4409,6 +5098,9 @@ export default function AccountingPage() {
                     recon={globalRecon}
                     onLink={linkPayments}
                     onIgnore={ignorePayment}
+                    carrier={carrierShown}
+                    onCarrierVerify={verifyCarrier}
+                    onCarrierUndo={unverifyCarrier}
                   />
                 ))}
               </>
