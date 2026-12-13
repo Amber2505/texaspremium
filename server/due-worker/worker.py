@@ -58,8 +58,31 @@ RENEW_FIELDS = {"territory": "21889", "division": "23094", "region": "22632", "d
 HEADERS = {"X-Office-Key": KEY}
 
 
+_beat = time.time()  # last sign of life; the watchdog restarts the worker if it goes stale
+WATCHDOG_MIN = float(os.getenv("WATCHDOG_MIN", "20"))
+
+
 def log(*a):
+    global _beat
+    _beat = time.time()
     print(datetime.now().strftime("%H:%M:%S"), *a, flush=True)
+
+
+def log_beat():
+    global _beat
+    _beat = time.time()
+
+
+def _watchdog():
+    """A browser call can hang forever (crashed tab, stuck page). Nothing is logged then
+    and the worker drops off the admin page, so exit and let Railway restart it."""
+    while True:
+        time.sleep(60)
+        quiet = time.time() - _beat
+        if WATCHDOG_MIN > 0 and quiet > WATCHDOG_MIN * 60:
+            print(datetime.now().strftime("%H:%M:%S"),
+                  f"[watchdog] nothing happened for {int(quiet // 60)} min, restarting", flush=True)
+            os._exit(1)
 
 
 def site_domain(host):
@@ -717,6 +740,9 @@ def open_site(page, url):
     settle(page)
     _leave_insured_site(page)
     check_down(page)
+
+class HelpBusy(BaseException):
+    """Another screen is already waiting for your help: this policy goes back in line."""
 
 
 LIVE_EVERY = float(os.getenv("DUE_LIVE_EVERY_SEC", "1"))
@@ -1677,6 +1703,27 @@ def _ai_wait(page, fn, *args):
 def _desc(e):
     return {k: e[k] for k in ("tag", "id", "name", "placeholder", "text")}
 
+SIGNED_OUT_JS = r"""() => {
+  const vis = (e) => e.getClientRects().length > 0;
+  const words = [...document.querySelectorAll("a, button, [role=button], input[type=submit]")].filter(vis)
+    .map((e) => (e.innerText || e.value || "").trim().toLowerCase()).filter((t) => t && t.length < 30);
+  if (words.some((t) => /^(log ?out|sign ?out|log ?off)$/.test(t))) return false;
+  return words.some((t) => /^(agent |producer )?(log ?in|sign ?in)( here| now)?$/.test(t));
+}"""
+
+
+def _signed_out(page):
+    """A sign-in form, or a home page with a Log in button and no Log out: not signed in yet."""
+    if _on_login(page):
+        return True
+    for fr in page.frames:
+        try:
+            if fr.evaluate(SIGNED_OUT_JS):
+                return True
+        except Exception:
+            continue
+    return False
+
 
 def _do_step(ctx, page, step, policy):
     """Run one saved/AI step. Returns the page now in front (a click may open a new tab)."""
@@ -2233,16 +2280,21 @@ def _help_loop(ctx, page, task, question, forced):
     hid = task["id"]
     policy = task.get("policy") or ""
     names = task.get("names") or []
+    opened = api("/reminders/help/open", {"id": hid, "computer": NAME, "carrier": names[0] if names else "",
+                                          "policy": policy, "question": question, "url": page.url,
+                                          "screenshot": _shot(page), "quiet": forced,
+                                          "kind": task.get("type") or ""}) or {}
+    if opened.get("busy"):  # one question at a time: you're already helping another screen
+        log(f"[help] another screen is waiting for you: {policy} goes back in line")
+        raise HelpBusy()
     log(f"[help] asking for help: {question}")
-    api("/reminders/help/open", {"id": hid, "computer": NAME, "carrier": names[0] if names else "",
-                                 "policy": policy, "question": question, "url": page.url,
-                                 "screenshot": _shot(page), "quiet": forced})
     wait = HELP_WAIT_MIN * 60 if HELP_WAIT_MIN > 0 else float("inf")
     steps, deadline, last_frame = [], time.time() + wait, time.time()
     hints_given = task.setdefault("_hints_given", [])
     choose = None  # a dropdown the admin clicked: its options, shown on the admin page
     last_act, npages = 0.0, len(ctx.pages)
     while time.time() < deadline:
+        log_beat()  # waiting for you isn't "stuck"
         # A click opened a new tab (or the tab closed): show the one in front
         if len(ctx.pages) > npages or page.is_closed():
             page = ctx.pages[-1]
@@ -2490,17 +2542,59 @@ def _remember_portal(names, url):
             json.dump(data, f, indent=1)
 
 
+BILL_SPOT_JS = r"""() => {
+  const re = /amount due|payment due|next (payment|installment|due)|due date|balance due|past due|minimum due|outstanding|pending cancel|notice of cancel|cancel+ed|reinstat/i;
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let n;
+  while ((n = walk.nextNode())) {
+    if (!re.test(n.textContent)) continue;
+    const el = n.parentElement;
+    if (!el || !el.getClientRects().length) continue;
+    const r = el.getBoundingClientRect();
+    if (r.top >= 0 && r.bottom <= innerHeight) return false;  // already in the first picture
+    el.scrollIntoView({ block: "center" });
+    return true;
+  }
+  return false;
+}"""
+
+
+def _billing_shots(pg):
+    """What a person looks at: the top of the page, plus the billing / cancellation part
+    when it's further down. The reader sees these along with the page text."""
+    shots = []
+    try:
+        pg.evaluate("() => window.scrollTo(0, 0)")
+    except Exception:
+        pass
+    s = _shot(pg, 60)
+    if s:
+        shots.append(s)
+    for fr in pg.frames:
+        try:
+            if fr.evaluate(BILL_SPOT_JS):
+                pg.wait_for_timeout(300)
+                s = _shot(pg, 60)
+                if s:
+                    shots.append(s)
+                break
+        except Exception:
+            continue
+    return shots
+
+
 def _read_until_clear(ctx, pg, task):
     """Read the policy page and have astral check it can find what it needs (due date,
-    amount, autopay). If it can't, ask you to show it (go to the right tab, Mark the due
-    date and amount, or type a tip) instead of giving up. Only Skip moves on."""
+    amount, autopay). If it can't, look again first (the page may still have been loading),
+    then ask you to show it (go to the right tab, Mark the due date and amount, or type a
+    tip) instead of giving up. Only Skip moves on."""
     policy = task.get("policy") or ""
     pg = pg if task.get("_after_done") else _after_open(ctx, pg, policy)
-    out, shown = read_page(pg), []
+    out, shown, looked_again = read_page(pg), [], False
     for _ in range(int(os.getenv("DUE_READ_HELP_ROUNDS", "5"))):
         try:
             peek = api("/reminders/peek", {"id": task.get("id", ""), "text": out.get("text", ""),
-                                           "title": out.get("title", ""),
+                                           "title": out.get("title", ""), "shots": _billing_shots(pg),
                                            "hints": site_hints(out.get("finalUrl") or "")}, tries=2)
         except Exception as e:
             log(f"[read] couldn't check the page with astral: {str(e)[:100]}")
@@ -2511,6 +2605,15 @@ def _read_until_clear(ctx, pg, task):
         if not problem:
             _learn_after_open(pg, policy, shown)
             return out, pg
+        if not looked_again:
+            # Most "can't find it" were a page still loading: look again like a person first
+            looked_again = True
+            log(f"[read] {policy}: {problem}. Looking again before asking for help")
+            settle(pg, 4000)
+            if not _has_due(_page_text(pg)):
+                _dig_for_due(pg)
+            out = read_page(pg)
+            continue
         log(f"[read] {policy}: {problem}. Asking for help")
         res, pg, hsteps = ask_for_help(
             ctx, pg, task,
@@ -2601,6 +2704,11 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         saved = None if err else _saved_steps(site, recipe_key)
         if err:  # the AI signs in first, then the saved way is still used
             pending_saved = _saved_steps(site, recipe_key)
+        elif saved and _signed_out(page):
+            # Signed out (NatGen's home page shows Log in, no form): sign in first, then the saved
+            # way. Running it now would fail and count against steps that are fine.
+            log(f"[agent] {site}: not signed in yet, signing in before the saved steps")
+            pending_saved, saved = saved, None
 
     def replay(steps, what):
         """Run saved steps with no AI. The page with the policy open, or None (back on home)."""
@@ -2646,16 +2754,22 @@ def run_agent(ctx, page, task, recipe_key="agent"):
             if cur is not page:
                 cur.close()
             return out
-        saved_failed = True
-        log(f"[agent] {site}: saved steps didn't open the policy, AI takes over")
-        try:  # after 3 misses in a row every screen stops using that way
-            api("/reminders/lesson/bad", {"site": site, "key": recipe_key}, tries=2)
-            _lesson_cache.pop(site, None)
-        except Exception:
-            pass
+        if _signed_out(page):
+            # The site signed us out on the way: not the steps' fault. Sign in, then the same steps
+            log(f"[agent] {site}: signed out during the saved steps, signing in and trying them again")
+            pending_saved = saved
+        else:
+            saved_failed = True
+            log(f"[agent] {site}: saved steps didn't open the policy, AI takes over")
+            try:  # after 3 misses in a row every screen stops using that way
+                api("/reminders/lesson/bad", {"site": site, "key": recipe_key}, tries=2)
+                _lesson_cache.pop(site, None)
+            except Exception:
+                pass
 
     # 2) AI drives the site, one action at a time; a person helps when it's stuck
     cur, history, steps = page, [], []
+    last_try = None  # (action, page before it): the same action on an unchanged page is refused
     ai_signin, gave_up, done_no_due, dug = 0, 0, 0, set()
     lessons = _lessons_text(site)
     for _round in range(int(os.getenv("DUE_AGENT_ROUNDS", "4"))):  # AI, a person helps, AI again...
@@ -2677,7 +2791,7 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                     return {"error": err, **read_page(cur)}
                 helped = True
                 continue
-            if pending_saved and not _on_login(cur):
+            if pending_saved and not _signed_out(cur):
                 trying, pending_saved = pending_saved, None
                 live.say(f"Signed in. Following the {len(trying)} saved steps for {site}", cur)
                 try:
@@ -2689,6 +2803,11 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                         break
                 except Exception as e:
                     log(f"[agent] {site}: saved steps after sign-in failed ({str(e)[:80]}), AI continues")
+                    try:  # signed in this time, so it really is the steps
+                        api("/reminders/lesson/bad", {"site": site, "key": recipe_key}, tries=2)
+                        _lesson_cache.pop(site, None)
+                    except Exception:
+                        pass
             if live.tips:  # tips you typed on the admin page while it works: act on them now
                 for tip in live.tips:
                     task.setdefault("_hints_given", []).append(tip)
@@ -2784,6 +2903,13 @@ def run_agent(ctx, page, task, recipe_key="agent"):
                     history.append(f"(refused: [{el['i']}] is policy {others[0]}, not {policy}. Search for {policy})")
                     continue
                 text = str(act.get("text") or "")
+                fp = hash(cur.url + _page_text(cur)[:6000])
+                key = (kind, json.dumps(_desc(el), sort_keys=True), text)
+                if last_try and last_try == (key, fp):
+                    history.append(f"(refused: you just did {kind} [{el['i']}] and nothing changed. Do something "
+                                   "else: another element, the search box, a tab, scroll, or back)")
+                    continue
+                last_try = (key, fp)
                 step = {"do": kind, "target": _desc(el)}
                 if kind == "click" and _norm_js(policy) in _norm_js(el["text"]):
                     # A results link showing this policy number: match by the number next time
@@ -3721,6 +3847,7 @@ def main():
         ctx.add_init_script(HUMAN_JS)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         log(f"Cloud worker '{NAME}' started")
+        threading.Thread(target=_watchdog, daemon=True).start()
         try:
             vault.load(force=True)  # say right away whether Bitwarden works
         except Exception as e:
@@ -3734,6 +3861,7 @@ def main():
         except Exception as e:
             log(f"[learn] couldn't move saved steps: {e}")
         while True:
+            log_beat()
             busy = False
             if live.hold:  # Paused from the admin page
                 live.idle("Paused from the admin page")
@@ -3787,6 +3915,8 @@ def main():
                         except SiteDown as e:
                             live.say(f"{e}. Moving on to other carriers", None)
                             result = {"error": f"SITE_DOWN: {e}"[:300], "text": ""}
+                        except HelpBusy:
+                            result = {"error": "HELP_BUSY", "text": ""}
                         except Stopped:
                             log(f"[policy] {task['id']}: stopped from the admin page")
                             result = {"error": "Stopped from the admin page", "text": "", "finalUrl": ""}
@@ -3798,6 +3928,8 @@ def main():
                                 result = take_over(ctx, task, f"Something went wrong ({type(e).__name__}: "
                                                               f"{str(e)[:100]}). Take over and open the policy's "
                                                               "amount due, then press Done, or press Skip.")
+                            except HelpBusy:
+                                result = {"error": "HELP_BUSY", "text": ""}
                             except (Stopped, TakeOver):
                                 result = {"error": f"{type(e).__name__}: {e}"[:300], **read_page(page)}
                             except SiteDown as e2:
@@ -3817,7 +3949,7 @@ def main():
                             f"{' (' + result['error'] + ')' if result.get('error') else ''}")
                     else:
                         break
-            except (Exception, Stopped, TakeOver, SiteDown):
+            except (Exception, Stopped, TakeOver, SiteDown, HelpBusy):
                 log("[loop] error:\n" + traceback.format_exc()[-1500:])
                 try:
                     page.close()

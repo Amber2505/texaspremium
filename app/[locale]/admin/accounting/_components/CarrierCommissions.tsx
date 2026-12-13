@@ -1,4 +1,5 @@
 // app/[locale]/admin/accounting/_components/CarrierCommissions.tsx
+/* eslint-disable @typescript-eslint/no-explicit-any */
 // Commission from each carrier (bank deposits → carrier), and a warning when a
 // carrier we still pay premium to hasn't sent commission in 2–3 months.
 // Deposits that don't say "commission" are shown in red until accounting marks them.
