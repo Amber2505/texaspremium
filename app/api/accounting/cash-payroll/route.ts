@@ -15,6 +15,7 @@ type CashPayrollDoc = {
   amount: number;
   note: string;
   createdAt: Date;
+  kind?: "referral"; // missing = cash payroll
 };
 
 async function coll() {
@@ -27,6 +28,7 @@ export async function GET(req: NextRequest) {
   const denied = requireAdmin(req);
   if (denied) return denied;
   const month = req.nextUrl.searchParams.get("month") || "";
+  const referral = req.nextUrl.searchParams.get("kind") === "referral";
   if (!/^\d{4}-\d{2}$/.test(month))
     return NextResponse.json(
       { error: "month=YYYY-MM required" },
@@ -35,7 +37,10 @@ export async function GET(req: NextRequest) {
   const entries = await (
     await coll()
   )
-    .find({ date: { $regex: `^${month}` } })
+    .find({
+      date: { $regex: `^${month}` },
+      kind: referral ? "referral" : { $ne: "referral" },
+    })
     .sort({ date: 1, createdAt: 1 })
     .toArray();
   return NextResponse.json({
@@ -68,6 +73,9 @@ export async function POST(req: NextRequest) {
       .trim()
       .slice(0, 200),
     createdAt: new Date(),
+    ...((b as { kind?: string }).kind === "referral"
+      ? { kind: "referral" as const }
+      : {}),
   };
   const r = await (await coll()).insertOne(doc);
   return NextResponse.json({ success: true, id: String(r.insertedId) });

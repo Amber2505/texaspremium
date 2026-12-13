@@ -10,6 +10,12 @@ import AgencyFeeChart from "./_components/AgencyFeeChart";
 import CashPayrollCard, {
   type CashPayrollEntry,
 } from "./_components/CashPayrollCard";
+import CarrierCommissionsCard, {
+  commissionLines,
+  countsAsCommission,
+  useDepositNotes,
+} from "./_components/CarrierCommissions";
+import BookOfBusiness from "./_components/BookOfBusiness";
 import {
   Upload,
   ChevronDown,
@@ -35,6 +41,7 @@ type ReceiptRow = {
   premium: number;
   fees: number;
   total: number;
+  txType?: string; // Matrix "Type": NEW, RWR, INS, END…
 };
 
 type Receipt = {
@@ -291,6 +298,7 @@ function processCSVToReceipts(rawRows: RawRow[]): Receipt[] {
         fees: parseAmount(r["Fees"]),
         total: parseAmount(r["Total"]),
         isFeeRow: isFeeRow(r),
+        txType: (r["Type"] || "").trim(),
       }))
       .filter((r) => r.premium > 0 || r.fees > 0);
     if (!parsed.length) return;
@@ -779,7 +787,7 @@ const CARRIER_RULES: CarrierRule[] = [
   {
     name: "Venture",
     bank: /VENTURE GENERAL|OLD AMERICAN COU\s+ORIG ID:\w?750728676/i,
-    co: /venture/i,
+    co: /\bventure/i,
   },
   { name: "Hillco", bank: /HILLCO/i, co: /hillco/i },
   { name: "Wellington", bank: /WELLINGTON/i, co: /wellington/i },
@@ -788,6 +796,12 @@ const CARRIER_RULES: CarrierRule[] = [
   { name: "Trinity", bank: /\bTRINITY\b/i, co: /trinity/i },
   { name: "Propeller", bank: /PROPELLER SURETY/i, co: /propeller/i, wait: 3 },
   { name: "Sycamore", bank: /SYCAMORE SPECIALTY/i, co: /sycamore/i, wait: 3 },
+  {
+    name: "Mexico",
+    bank: /MEX INSURANCE/i,
+    co: /adventure mexican|mexic/i,
+    wait: 3,
+  },
   { name: "Entegra", bank: /Entegra General/i, co: /entegra/i, byName: true },
   { name: "Acacia", bank: /ACACIA/i, co: /acacia/i },
   {
@@ -936,7 +950,9 @@ function buildCarrierChecks(
     const drafts = allDrafts.filter((d: any) => !returned.includes(d));
     const credits = allCredits.filter((c: any) => !usedCredit.has(c));
 
+    const usedDrafts = new Set<any>();
     const take = (picked: Item[], t: any) => {
+      usedDrafts.add(t);
       const ds = [...new Set(picked.map((p) => p.dateKey))].sort();
       const m: CarrierMatch = {
         carrier: rule.name,
@@ -953,7 +969,7 @@ function buildCarrierChecks(
     for (const t of drafts) {
       const name = String(t.name || "").toUpperCase();
       const lo = new Date(t.date + "T12:00:00");
-      lo.setDate(lo.getDate() - 14);
+      lo.setDate(lo.getDate() - 21);
       const from = lo.toISOString().slice(0, 10);
       const pool = items.filter(
         (i) => !i.done && i.dateKey <= t.date && i.dateKey >= from,
@@ -1033,7 +1049,7 @@ function buildCarrierChecks(
       }
       if (done) continue;
       // 4) Any few receipts that add up exactly (oldest first)
-      const cand = pool.slice(0, 24);
+      const cand = pool.slice(-24);
       const picked: Item[] = [];
       let found: Item[] | null = null;
       const dfs = (k: number, sum: number) => {
@@ -1050,6 +1066,44 @@ function buildCarrierChecks(
           return;
         picked.push(cand[k]);
         dfs(k + 1, sum + cand[k].amount);
+        picked.pop();
+        dfs(k + 1, sum);
+      };
+      dfs(0, 0);
+      if (found) take(found, t);
+    }
+
+    // Second look at drafts still unmatched: they can pay receipts from up to 3 business
+    // days before OR after them (2–3 days charged together, or the carrier was paid
+    // before the receipt was entered). Any mix of those receipts that adds up exactly.
+    const bizGap = (a: string, b: string) =>
+      a <= b ? bizDaysBetween(a, b) : bizDaysBetween(b, a);
+    for (const t of drafts) {
+      if (usedDrafts.has(t)) continue;
+      const near = items
+        .filter((i) => !i.done && bizGap(i.dateKey, t.date) <= 3)
+        .sort((a, b) => bizGap(a.dateKey, t.date) - bizGap(b.dateKey, t.date))
+        .slice(0, 20);
+      if (!near.length) continue;
+      const targets = [
+        cents(t.amount),
+        ...credits
+          .filter((c: any) => c.date === t.date)
+          .map((c: any) => cents(t.amount + c.amount)),
+      ];
+      const top = Math.max(...targets) + 1;
+      const hit = (sum: number) => targets.some((x) => Math.abs(x - sum) <= 1);
+      const picked: Item[] = [];
+      let found: Item[] | null = null;
+      const dfs = (k: number, sum: number) => {
+        if (found) return;
+        if (picked.length >= 1 && hit(sum)) {
+          found = [...picked];
+          return;
+        }
+        if (k >= near.length || picked.length >= 6 || sum > top) return;
+        picked.push(near[k]);
+        dfs(k + 1, sum + near[k].amount);
         picked.pop();
         dfs(k + 1, sum);
       };
@@ -1238,6 +1292,7 @@ function ReceiptCard({
   carrier,
   onCarrierVerify,
   onCarrierUndo,
+  squareNote,
 }: {
   receipt: Receipt;
   onSave: (id: string, rows: ReceiptRow[], notes: string) => Promise<void>;
@@ -1252,6 +1307,7 @@ function ReceiptCard({
   onLink?: () => void;
   carrier?: CarrierMatch[];
   onCarrierVerify?: (carrier: string, note: string) => Promise<void>;
+  squareNote?: { _id: string; note: string };
   onCarrierUndo?: (id: string) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
@@ -1362,6 +1418,31 @@ function ReceiptCard({
               ✗ Not in Square
             </button>
           ))}
+        {match && !match.ok && !receipt.isVoided && onCarrierVerify && (
+          <button
+            onClick={() => {
+              setVerifyFor(verifyFor === "Square" ? null : "Square");
+              setVerifyNote("");
+            }}
+            title="Checked it? Mark it verified with a note (e.g. paid by another card, refunded)"
+            className="text-xs px-2 py-0.5 rounded flex-shrink-0 border border-gray-300 text-gray-600 bg-white hover:bg-gray-50"
+          >
+            Verify
+          </button>
+        )}
+        {!match && squareNote && !receipt.isVoided && (
+          <button
+            onClick={() =>
+              confirm(
+                `Undo "verified" for Square?\nNote: ${squareNote.note}`,
+              ) && onCarrierUndo?.(squareNote._id)
+            }
+            title={`Checked by staff: ${squareNote.note}`}
+            className="text-xs px-2 py-0.5 rounded flex-shrink-0 bg-blue-50 text-blue-700 max-w-[220px] truncate"
+          >
+            ✓ Square verified
+          </button>
+        )}
         {match?.wrongAuth && !receipt.isVoided && (
           <span
             title={`The receipt has auth # ${match.wrongAuth.typed}, but the Square payment for this customer has ${match.wrongAuth.correct}. Fix the reference # in Matrix.`}
@@ -2762,6 +2843,7 @@ function DayBlock({
   carrier,
   onCarrierVerify,
   onCarrierUndo,
+  squareVerified,
 }: {
   day: DaySummary;
   onSaveReceipt: (
@@ -2782,6 +2864,7 @@ function DayBlock({
     note: string,
   ) => Promise<void>;
   onCarrierUndo?: (id: string) => Promise<void>;
+  squareVerified?: Map<string, { _id: string; note: string }>;
 }) {
   const [collapsed, setCollapsed] = useState(true);
   const [linking, setLinking] = useState<string | null>(null);
@@ -3016,6 +3099,9 @@ function DayBlock({
                       onCarrierVerify && ((c, n) => onCarrierVerify(r, c, n))
                     }
                     onCarrierUndo={onCarrierUndo}
+                    squareNote={squareVerified?.get(
+                      `${r.receiptNo}_${r.dateKey}`,
+                    )}
                     onLink={() =>
                       setLinking(linking === r.receiptNo ? null : r.receiptNo)
                     }
@@ -3496,287 +3582,6 @@ function DailySettlementTable({
   );
 }
 
-function CarrierCommissions({
-  plaidTransactions,
-  monthKey,
-  onMonthSelect,
-}: {
-  plaidTransactions: any[];
-  monthKey: string;
-  onMonthSelect: (year: number, month: number) => void;
-}) {
-  const [open, setOpen] = useState(false);
-
-  // Extract carrier name from "ORIG CO NAME:Kemper PMT" → "Kemper PMT"
-  const extractCarrier = (name: string): string => {
-    const match = name.match(/ORIG CO NAME:\s*(.+?)(?:\s+ORIG ID|\s*$)/i);
-    return match
-      ? match[1].trim()
-      : name.replace(/^ORIG CO NAME:\s*/i, "").trim();
-  };
-
-  // Rule: credit deposits whose name starts with "ORIG CO NAME:" and is NOT Square
-  const isCommission = (tx: any): boolean => {
-    if (typeof tx.amount !== "number" || tx.amount >= 0) return false;
-    const name = (tx.name || "").trim();
-    if (!name.startsWith("ORIG CO NAME:")) return false;
-    // Square payouts come through as "ORIG CO NAME:Square" — exclude
-    const carrier = extractCarrier(name).toLowerCase();
-    if (carrier.startsWith("square")) return false;
-    return true;
-  };
-
-  const commissionTxs = plaidTransactions.filter(isCommission);
-
-  // Current month group-by-carrier
-  const thisMonthTxs = commissionTxs.filter((tx) =>
-    (tx.date || "").startsWith(monthKey),
-  );
-
-  const byCarrier = new Map<
-    string,
-    {
-      total: number;
-      count: number;
-      deposits: { date: string; amount: number }[];
-    }
-  >();
-
-  thisMonthTxs.forEach((tx) => {
-    const carrier = extractCarrier(tx.name || "");
-    const amount = Math.abs(tx.amount);
-    const existing = byCarrier.get(carrier) || {
-      total: 0,
-      count: 0,
-      deposits: [],
-    };
-    existing.total += amount;
-    existing.count += 1;
-    existing.deposits.push({ date: tx.date, amount });
-    byCarrier.set(carrier, existing);
-  });
-
-  const carrierRows = Array.from(byCarrier.entries())
-    .map(([carrier, data]) => ({ carrier, ...data }))
-    .sort((a, b) => b.total - a.total);
-
-  const monthTotal = carrierRows.reduce((s, r) => s + r.total, 0);
-
-  // 6-month history for the chart
-  const monthlyTotals = new Map<string, number>();
-  commissionTxs.forEach((tx) => {
-    const m = (tx.date || "").slice(0, 7); // "2026-05"
-    if (!m) return;
-    monthlyTotals.set(m, (monthlyTotals.get(m) || 0) + Math.abs(tx.amount));
-  });
-
-  // Build last 6 months including current
-  const [yearStr, monthStr] = monthKey.split("-");
-  const currentDate = new Date(parseInt(yearStr), parseInt(monthStr) - 1, 1);
-  const chartData: {
-    month: string;
-    label: string;
-    total: number;
-    isCurrent: boolean;
-  }[] = [];
-  for (let i = 5; i >= 0; i--) {
-    const d = new Date(
-      currentDate.getFullYear(),
-      currentDate.getMonth() - i,
-      1,
-    );
-    const m = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-    chartData.push({
-      month: m,
-      label: d.toLocaleDateString("en-US", { month: "short" }),
-      total: monthlyTotals.get(m) || 0,
-      isCurrent: m === monthKey,
-    });
-  }
-  const maxChart = Math.max(...chartData.map((c) => c.total), 1);
-
-  if (commissionTxs.length === 0) {
-    return (
-      <div className="bg-white rounded-xl shadow-sm p-5 mb-6">
-        <h2 className="text-sm font-semibold text-gray-900 mb-2">
-          Carrier Commissions
-        </h2>
-        <p className="text-xs text-gray-400">
-          No commission deposits found yet. Run Square Reconcile to load Plaid
-          data, or check that bank sync has run recently.
-        </p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="bg-white rounded-xl shadow-sm p-5 mb-6">
-      <div className="flex items-center justify-between mb-4">
-        <div>
-          <h2 className="text-sm font-semibold text-gray-900">
-            Carrier Commissions
-          </h2>
-          <p className="text-xs text-gray-400 mt-0.5">
-            ACH deposits identified as commission (excludes Square payouts)
-          </p>
-        </div>
-        <button
-          onClick={() => setOpen(!open)}
-          className="p-1 hover:bg-gray-100 rounded"
-        >
-          <ChevronDown
-            className={`w-4 h-4 text-gray-400 transition-transform ${open ? "" : "-rotate-90"}`}
-          />
-        </button>
-      </div>
-
-      {/* Summary strip */}
-      <div className="grid grid-cols-3 gap-3 mb-4">
-        <div className="rounded-lg bg-green-50 border border-green-100 p-3">
-          <p className="text-xs text-green-700 mb-0.5">This month</p>
-          <p className="text-lg font-bold text-green-700">{fmt(monthTotal)}</p>
-          <p className="text-[10px] text-green-600">
-            {carrierRows.length} carrier{carrierRows.length !== 1 ? "s" : ""} ·{" "}
-            {thisMonthTxs.length} deposit{thisMonthTxs.length !== 1 ? "s" : ""}
-          </p>
-        </div>
-        <div className="rounded-lg bg-emerald-50 border border-emerald-100 p-3">
-          <p className="text-xs text-emerald-700 mb-0.5">6-month average</p>
-          <p className="text-lg font-bold text-emerald-700">
-            {fmt(
-              chartData
-                .filter((c) => c.total > 0)
-                .reduce((s, c) => s + c.total, 0) /
-                Math.max(chartData.filter((c) => c.total > 0).length, 1),
-            )}
-          </p>
-          <p className="text-[10px] text-emerald-600">
-            Months with data: {chartData.filter((c) => c.total > 0).length}/6
-          </p>
-        </div>
-        <div className="rounded-lg bg-teal-50 border border-teal-100 p-3">
-          <p className="text-xs text-teal-700 mb-0.5">Top carrier this month</p>
-          <p className="text-base font-bold text-teal-700 truncate">
-            {carrierRows[0]?.carrier || "—"}
-          </p>
-          <p className="text-[10px] text-teal-600">
-            {carrierRows[0] ? fmt(carrierRows[0].total) : ""}
-          </p>
-        </div>
-      </div>
-
-      {/* Bar chart */}
-      <div className="mb-4 border border-gray-100 rounded-lg p-4 bg-gradient-to-b from-green-50/30 to-white">
-        <p className="text-xs font-medium text-gray-600 mb-3">
-          Last 6 months — commission income
-        </p>
-        <div className="flex items-end justify-between gap-2 h-32">
-          {chartData.map((c) => {
-            const heightPct = (c.total / maxChart) * 100;
-            return (
-              <div
-                key={c.month}
-                className="flex-1 flex flex-col items-center gap-1.5 cursor-pointer group"
-                title={`${c.label}: ${fmt(c.total)} — click to view`}
-                onClick={() => {
-                  const [y, m] = c.month.split("-").map(Number);
-                  onMonthSelect(y, m - 1);
-                }}
-              >
-                <div className="text-[10px] font-semibold text-gray-700">
-                  {c.total > 0 ? fmt(c.total).replace(/\.\d+$/, "") : "—"}
-                </div>
-                <div
-                  className="w-full flex items-end"
-                  style={{ height: "80px" }}
-                >
-                  <div
-                    className={`w-full rounded-t transition-all ${
-                      c.isCurrent
-                        ? "bg-gradient-to-t from-green-600 to-green-400"
-                        : "bg-gradient-to-t from-green-400 to-green-300"
-                    }`}
-                    style={{
-                      height: `${Math.max(heightPct, c.total > 0 ? 4 : 0)}%`,
-                      minHeight: c.total > 0 ? "4px" : "0",
-                    }}
-                  />
-                </div>
-                <div
-                  className={`text-[10px] group-hover:text-green-700 transition-colors ${
-                    c.isCurrent ? "font-bold text-green-700" : "text-gray-500"
-                  }`}
-                >
-                  {c.label}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {open && (
-        <div className="border border-gray-100 rounded-lg overflow-hidden">
-          <table className="w-full text-xs">
-            <thead>
-              <tr className="bg-gray-50 text-gray-500 border-b border-gray-100">
-                <th className="px-3 py-2 text-left">Carrier</th>
-                <th className="px-3 py-2 text-center">Deposits</th>
-                <th className="px-3 py-2 text-left">Dates</th>
-                <th className="px-3 py-2 text-right">Total this month</th>
-                <th className="px-3 py-2 text-right">% of month</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-50">
-              {carrierRows.map((row) => (
-                <tr key={row.carrier} className="hover:bg-gray-50">
-                  <td className="px-3 py-2 font-medium text-gray-800">
-                    {row.carrier}
-                  </td>
-                  <td className="px-3 py-2 text-center text-gray-500">
-                    {row.count}
-                  </td>
-                  <td className="px-3 py-2 text-gray-500 text-[11px]">
-                    {row.deposits
-                      .sort((a, b) => a.date.localeCompare(b.date))
-                      .map((d) =>
-                        new Date(d.date + "T12:00:00").toLocaleDateString(
-                          "en-US",
-                          {
-                            month: "short",
-                            day: "numeric",
-                          },
-                        ),
-                      )
-                      .join(", ")}
-                  </td>
-                  <td className="px-3 py-2 text-right font-semibold text-green-700">
-                    {fmt(row.total)}
-                  </td>
-                  <td className="px-3 py-2 text-right text-gray-400">
-                    {((row.total / Math.max(monthTotal, 1)) * 100).toFixed(1)}%
-                  </td>
-                </tr>
-              ))}
-              <tr className="border-t-2 border-gray-200 bg-gray-50 font-semibold">
-                <td className="px-3 py-2 text-gray-700">Total</td>
-                <td className="px-3 py-2 text-center text-gray-500">
-                  {thisMonthTxs.length}
-                </td>
-                <td className="px-3 py-2" />
-                <td className="px-3 py-2 text-right text-green-700">
-                  {fmt(monthTotal)}
-                </td>
-                <td className="px-3 py-2 text-right text-gray-500">100%</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      )}
-    </div>
-  );
-}
-
 function PayoutBreakdownTable({
   squarePayouts,
   totalGross,
@@ -3993,6 +3798,9 @@ export default function AccountingPage() {
   const [manualMatches, setManualMatches] = useState<ManualMatch[]>([]);
   const [ignored, setIgnored] = useState<IgnoredPayment[]>([]);
   const [cashPayroll, setCashPayroll] = useState<CashPayrollEntry[]>([]);
+  // Accounting's decisions on carrier deposits that aren't clearly commission
+  const deposits = useDepositNotes();
+  const [referrals, setReferrals] = useState<CashPayrollEntry[]>([]);
 
   const monthKey = getMonthKey(viewYear, viewMonth);
   // Carrier drafts in the bank (Plaid) matched to what we collected for each carrier
@@ -4023,6 +3831,25 @@ export default function AccountingPage() {
     );
     return out;
   }, [carrierChecks, carrierVerified]);
+  // "Not in Square" receipts staff checked and noted (saved like a carrier, as "Square")
+  const squareVerified = React.useMemo(() => {
+    const m = new Map<string, { _id: string; note: string }>();
+    carrierVerified.forEach((v) => {
+      if (v._id.endsWith("_Square"))
+        m.set(v._id.slice(0, -"_Square".length), v);
+    });
+    return m;
+  }, [carrierVerified]);
+  const reconShown = React.useMemo(
+    () =>
+      globalRecon && {
+        ...globalRecon,
+        unmatchedCSV: globalRecon.unmatchedCSV.filter(
+          (r) => !squareVerified.has(`${r.receiptNo}_${r.dateKey}`),
+        ),
+      },
+    [globalRecon, squareVerified],
+  );
 
   useEffect(() => {
     const savedSession = localStorage.getItem("admin_session");
@@ -4052,6 +3879,7 @@ export default function AccountingPage() {
     loadIgnored();
     loadCashPayroll();
     loadCarrierVerified();
+    loadReferrals();
     setSquareByDate({});
     setSquarePayouts([]);
     setGlobalRecon(null);
@@ -4108,6 +3936,45 @@ export default function AccountingPage() {
         (await r.json().catch(() => ({}))).error || "Couldn't save",
       );
     await loadCashPayroll();
+  };
+
+  const loadReferrals = async () => {
+    try {
+      const r = await fetch(
+        `/api/accounting/cash-payroll?month=${monthKey}&kind=referral`,
+        { cache: "no-store" },
+      );
+      if (r.ok) setReferrals((await r.json()).entries || []);
+      else console.error("Couldn't load referrals", r.status);
+    } catch {
+      /* silent */
+    }
+  };
+
+  const addReferral = async (e: {
+    date: string;
+    name: string;
+    amount: number;
+  }) => {
+    const r = await fetch("/api/accounting/cash-payroll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...e, kind: "referral" }),
+    });
+    if (!r.ok)
+      throw new Error(
+        (await r.json().catch(() => ({}))).error || "Couldn't save",
+      );
+    await loadReferrals();
+  };
+
+  const deleteReferral = async (id: string) => {
+    await fetch("/api/accounting/cash-payroll", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    await loadReferrals();
   };
 
   const deleteCashPayroll = async (id: string) => {
@@ -4648,26 +4515,17 @@ export default function AccountingPage() {
                     <div className="bg-white rounded-xl shadow-sm p-4 mb-6">
                       {/* Row 1 — totals (revenue) + Row 1b — payroll outflows */}
                       {(() => {
-                        // Commission for this month — same rule as CarrierCommissions component
-                        const monthCommission = plaidTransactions
-                          .filter((tx: any) => {
-                            if (typeof tx.amount !== "number" || tx.amount >= 0)
-                              return false;
-                            const name = (tx.name || "").trim();
-                            if (!name.startsWith("ORIG CO NAME:")) return false;
-                            const after = name
-                              .replace(/^ORIG CO NAME:\s*/i, "")
-                              .trim()
-                              .toLowerCase();
-                            if (after.startsWith("square")) return false;
-                            // Exclude payroll/Intuit so commission stays clean
-                            if (after.startsWith("intuit")) return false;
-                            return (tx.date || "").startsWith(monthKey);
-                          })
-                          .reduce(
-                            (s: number, tx: any) => s + Math.abs(tx.amount),
-                            0,
-                          );
+                        // Carrier commission this month, same as the Carrier commissions
+                        // card: unclear deposits count once accounting marks them
+                        const monthCommission = commissionLines(
+                          plaidTransactions,
+                        )
+                          .filter(
+                            (l) =>
+                              l.date.startsWith(monthKey) &&
+                              countsAsCommission(l, deposits.notes),
+                          )
+                          .reduce((s, l) => s + l.amount, 0);
 
                         // Payroll outflows — Intuit ACH debits this month
                         // amount > 0 means money OUT in Plaid convention
@@ -4711,11 +4569,16 @@ export default function AccountingPage() {
                           (s, e) => s + e.amount,
                           0,
                         );
+                        const monthReferrals = referrals.reduce(
+                          (s, e) => s + e.amount,
+                          0,
+                        );
                         const netRevenue =
                           grossRevenue -
                           monthPayroll -
                           monthPayrollFees -
-                          monthCashPayroll;
+                          monthCashPayroll -
+                          monthReferrals;
 
                         return (
                           <>
@@ -4776,7 +4639,7 @@ export default function AccountingPage() {
                             </div>
 
                             {/* Row 1b — outflows + net */}
-                            <div className="grid grid-cols-5 gap-3 mb-4 pb-4 border-b border-gray-100">
+                            <div className="grid grid-cols-6 gap-3 mb-4 pb-4 border-b border-gray-100">
                               <div>
                                 <p className="text-xs text-gray-500 mb-0.5">
                                   Gross revenue
@@ -4834,6 +4697,13 @@ export default function AccountingPage() {
                                 entries={cashPayroll}
                                 onAdd={addCashPayroll}
                                 onDelete={deleteCashPayroll}
+                              />
+                              <CashPayrollCard
+                                kind="referral"
+                                monthKey={monthKey}
+                                entries={referrals}
+                                onAdd={addReferral}
+                                onDelete={deleteReferral}
                               />
                               <div className="flex items-center">
                                 <span className="text-xl text-gray-300 font-light mr-2">
@@ -5052,7 +4922,8 @@ export default function AccountingPage() {
 
                 {/* Carrier Commissions (from Plaid) */}
                 {plaidTransactions.length > 0 && (
-                  <CarrierCommissions
+                  <CarrierCommissionsCard
+                    deposits={deposits}
                     plaidTransactions={plaidTransactions}
                     monthKey={monthKey}
                     onMonthSelect={(y, m) => {
@@ -5068,7 +4939,7 @@ export default function AccountingPage() {
                   squareByDate={squareByDate}
                   selectedDate={selectedDate}
                   onSelectDay={setSelectedDate}
-                  recon={globalRecon}
+                  recon={reconShown}
                 />
 
                 {/* Day filter indicator */}
@@ -5095,7 +4966,8 @@ export default function AccountingPage() {
                     squareByDate={squareByDate}
                     squarePayouts={squarePayouts}
                     allDays={days}
-                    recon={globalRecon}
+                    recon={reconShown}
+                    squareVerified={squareVerified}
                     onLink={linkPayments}
                     onIgnore={ignorePayment}
                     carrier={carrierShown}
@@ -5103,6 +4975,9 @@ export default function AccountingPage() {
                     onCarrierUndo={unverifyCarrier}
                   />
                 ))}
+
+                {/* Book of business */}
+                <BookOfBusiness monthKey={monthKey} />
               </>
             )}
           </div>

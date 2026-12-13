@@ -3635,14 +3635,27 @@ def start_screen():
         return True
     if os.environ.get("DISPLAY"):
         return False
+    # A killed container leaves the old screen's lock behind; Restart reuses /tmp,
+    # so the new Xvfb would think :99 is taken and quit. Clear it first.
+    for stale in ("/tmp/.X99-lock", "/tmp/.X11-unix/X99"):
+        try:
+            os.unlink(stale)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log(f"Couldn't clear {stale}: {e}")
     try:
-        subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1366x900x24", "-nolisten", "tcp", "-ac"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        xvfb = subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1366x900x24", "-nolisten", "tcp", "-ac"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except FileNotFoundError:
         log("Xvfb isn't installed: running Chrome headless")
         return True
     os.environ["DISPLAY"] = ":99"
     for _ in range(100):
+        if xvfb.poll() is not None:  # Xvfb quit: no screen, run headless instead of crash-looping
+            log("Virtual screen didn't start: running Chrome headless")
+            os.environ.pop("DISPLAY", None)
+            return True
         if os.path.exists("/tmp/.X11-unix/X99"):
             break
         time.sleep(0.1)

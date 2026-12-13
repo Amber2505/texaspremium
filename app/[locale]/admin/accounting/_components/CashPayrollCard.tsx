@@ -1,14 +1,15 @@
 // app/[locale]/admin/accounting/_components/CashPayrollCard.tsx
-// "− Cash payroll" in the revenue row: cash paid to employees, entered by hand.
+// "− Cash payroll" and "− Referral paid" in the revenue row: cash paid to employees,
+// and referral fees paid out, entered by hand. Same card, `kind` picks which.
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
 
 // Size you dragged the box to, remembered in this browser
 const SIZE_KEY = "cash_payroll_box_size";
-function savedSize(): { w: number; h: number } | null {
+function savedSize(key: string): { w: number; h: number } | null {
   try {
-    return JSON.parse(localStorage.getItem(SIZE_KEY) || "null");
+    return JSON.parse(localStorage.getItem(key) || "null");
   } catch {
     return null;
   }
@@ -30,12 +31,29 @@ function fmt(n: number) {
   }).format(n);
 }
 
+const TEXT = {
+  payroll: {
+    label: "Cash payroll",
+    heading: "Cash paid to employees",
+    who: "Employee",
+    sizeKey: SIZE_KEY,
+  },
+  referral: {
+    label: "Referral paid",
+    heading: "Referral fees paid",
+    who: "Paid to (who referred)",
+    sizeKey: "referral_paid_box_size",
+  },
+};
+
 export default function CashPayrollCard({
+  kind = "payroll",
   monthKey,
   entries,
   onAdd,
   onDelete,
 }: {
+  kind?: "payroll" | "referral";
   monthKey: string;
   entries: CashPayrollEntry[];
   onAdd: (e: { date: string; name: string; amount: number }) => Promise<void>;
@@ -53,6 +71,7 @@ export default function CashPayrollCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const total = entries.reduce((s, e) => s + e.amount, 0);
+  const t = TEXT[kind];
   const boxRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -76,7 +95,7 @@ export default function CashPayrollCard({
     if (!el) return;
     try {
       localStorage.setItem(
-        SIZE_KEY,
+        t.sizeKey,
         JSON.stringify({ w: el.offsetWidth, h: el.offsetHeight }),
       );
     } catch {}
@@ -105,11 +124,11 @@ export default function CashPayrollCard({
       <span className="text-xl text-gray-300 font-light mr-2">−</span>
       <div>
         <p className="text-xs text-gray-500 mb-0.5 flex items-center gap-1">
-          Cash payroll
+          {t.label}
           <button
             onClick={() => setOpen(!open)}
             className="p-0.5 rounded hover:bg-gray-100 text-gray-400 hover:text-gray-700"
-            title="Add or view cash payroll"
+            title={`Add or view ${t.label.toLowerCase()}`}
           >
             {open ? <X className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
           </button>
@@ -117,7 +136,7 @@ export default function CashPayrollCard({
         <button
           onClick={() => setOpen(!open)}
           className="text-xl font-bold text-red-600 hover:underline"
-          title={`${entries.length} cash payment${entries.length !== 1 ? "s" : ""}`}
+          title={`${entries.length} payment${entries.length !== 1 ? "s" : ""}`}
         >
           {fmt(total)}
         </button>
@@ -128,14 +147,17 @@ export default function CashPayrollCard({
           ref={boxRef}
           onMouseUp={saveSize}
           style={
-            savedSize()
-              ? { width: savedSize()!.w, height: savedSize()!.h }
+            savedSize(t.sizeKey)
+              ? {
+                  width: savedSize(t.sizeKey)!.w,
+                  height: savedSize(t.sizeKey)!.h,
+                }
               : { width: 384 }
           }
-          className="absolute top-full left-0 mt-1 z-20 bg-white border border-gray-200 rounded-lg shadow-lg p-3 flex flex-col resize overflow-hidden min-w-[20rem] min-h-[16rem] max-w-[90vw] max-h-[80vh]"
+          className={`absolute top-full ${kind === "referral" ? "right-0" : "left-0"} mt-1 z-20 bg-white border border-gray-200 rounded-lg shadow-lg p-3 flex flex-col resize overflow-hidden min-w-[20rem] min-h-[16rem] max-w-[90vw] max-h-[80vh]`}
         >
           <p className="text-xs font-semibold text-gray-700 mb-2 flex justify-between">
-            Cash paid to employees
+            {t.heading}
             <span className="font-normal text-[10px] text-gray-400">
               drag corner ↘ to resize
             </span>
@@ -164,7 +186,7 @@ export default function CashPayrollCard({
               value={name}
               onChange={(e) => setName(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && add()}
-              placeholder="Employee"
+              placeholder={t.who}
               className="flex-1 text-xs border border-gray-300 rounded px-1.5 py-1"
             />
             <button
