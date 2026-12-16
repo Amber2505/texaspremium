@@ -251,6 +251,9 @@ export default function DocumentsPage() {
   const [search, setSearch] = useState("");
   const [listLoading, setListLoading] = useState(false);
   const [copiedRowId, setCopiedRowId] = useState<string | null>(null);
+  // Opened from an email link (?open=<id>): jump to that request once the list loads
+  const openFromLink = useRef<string | null>(null);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
 
   // ── Delete (password protected, like Guides) ──────────────────────────────
   const [deleteTarget, setDeleteTarget] = useState<RequestRow | null>(null);
@@ -297,6 +300,21 @@ export default function DocumentsPage() {
           return;
         }
         setAgentName(s.username || "");
+        if (openFromLink.current === null) {
+          const q = new URLSearchParams(window.location.search);
+          openFromLink.current = q.get("open") || "";
+          if (openFromLink.current) {
+            const list = q.get("list");
+            if (
+              list === "pending" ||
+              list === "uploaded" ||
+              list === "completed"
+            )
+              setListStatus(list);
+            setSearch((q.get("phone") || "").replace(/\D/g, "").slice(-10));
+            setTab("requests");
+          }
+        }
         setIsCheckingAuth(false);
       } catch {
         localStorage.removeItem("admin_session");
@@ -351,6 +369,26 @@ export default function DocumentsPage() {
     return () => clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search]);
+
+  // Email link: once the list has the request, open its documents (or point at it)
+  useEffect(() => {
+    const id = openFromLink.current;
+    if (!id || listLoading) return;
+    const row = rows.find((r) => r.id === id);
+    if (!row) return;
+    openFromLink.current = "";
+    window.history.replaceState(null, "", window.location.pathname); // a refresh won't reopen it
+    setHighlightId(row.id);
+    setTimeout(
+      () =>
+        document
+          .getElementById(`req-${row.id}`)
+          ?.scrollIntoView({ behavior: "smooth", block: "center" }),
+      100,
+    );
+    if (row.items.some((i) => i.uploaded)) openViewer(row);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows, listLoading]);
 
   // ── Create ────────────────────────────────────────────────────────────────
   const toggleTile = (k: TileKey) =>
@@ -1222,7 +1260,8 @@ export default function DocumentsPage() {
                     return (
                       <div
                         key={r.id}
-                        className={`border rounded-lg p-4 ${r.hasNew ? "border-blue-400 bg-blue-50/40" : "border-gray-200"}`}
+                        id={`req-${r.id}`}
+                        className={`border rounded-lg p-4 ${r.hasNew ? "border-blue-400 bg-blue-50/40" : "border-gray-200"} ${highlightId === r.id ? "ring-2 ring-blue-500" : ""}`}
                       >
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0">

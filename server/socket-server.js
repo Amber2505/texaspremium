@@ -889,6 +889,7 @@ async function sendDocumentEmail(kind, req) {
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.CRON_SECRET}` },
       body: JSON.stringify({
         kind, // 'received' | 'expired'
+        id: String(req._id),
         customerName: req.customerName,
         customerPhone: req.customerPhone,
         language: req.language,

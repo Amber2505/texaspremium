@@ -55,8 +55,8 @@ export async function POST(req: NextRequest) {
     <ul style="padding-left:18px;margin:0 0 16px;font-size:14px">
       ${items.map((i) => `<li style="color:${i.uploaded ? "#047857" : "#b91c1c"}">${i.uploaded ? "✓" : "✗"} ${esc(i.label)}</li>`).join("")}
     </ul>
-    <a href="${appUrl}/en/admin/documents" style="display:inline-block;background:#1e3a8a;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:bold">
-      Open Documents
+    <a href="${appUrl}/en/admin/documents?open=${encodeURIComponent(b.id || "")}&list=${received ? "uploaded" : "pending"}&phone=${String(b.customerPhone || "").replace(/\D/g, "").slice(-10)}" style=    <a href="${appUrl}/en/admin/documents" style="display:inline-block;background:#1e3a8a;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:bold">
+      ${received ? "View documents" : "Open request"}
     </a>
   </div>`;
 
