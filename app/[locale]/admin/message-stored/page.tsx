@@ -804,11 +804,17 @@ export default function MessageStoredPage() {
     }
   };
   const [claims, setClaims] = useState<
-    Record<string, { agentName: string; claimedAt: string }>
+    Record<
+      string,
+      { agentName: string; claimedAt: string; previousAgent?: string | null }
+    >
   >({});
   const [agentName, setAgentName] = useState("");
   const [showNamePrompt, setShowNamePrompt] = useState(false);
   const [nameInput, setNameInput] = useState("");
+  const [agentList, setAgentList] = useState<string[]>([]);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [newAgent, setNewAgent] = useState("");
   const [claiming, setClaiming] = useState(false);
 
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
@@ -1155,11 +1161,15 @@ export default function MessageStoredPage() {
     try {
       const res = await fetch("/api/messages/claims");
       const data = await res.json();
-      const map: Record<string, { agentName: string; claimedAt: string }> = {};
+      const map: Record<
+        string,
+        { agentName: string; claimedAt: string; previousAgent?: string | null }
+      > = {};
       for (const c of data.claims || []) {
         map[c.conversationId] = {
           agentName: c.agentName,
           claimedAt: c.claimedAt,
+          previousAgent: c.previousAgent || null,
         };
       }
       setClaims(map);
@@ -1174,6 +1184,43 @@ export default function MessageStoredPage() {
     const id = setInterval(fetchClaims, 15000);
     return () => clearInterval(id);
   }, [mounted, fetchClaims]);
+
+  // One list of names (Admin adds new ones): "janette" / "Janette" can't split someone's chats
+  const fetchAgents = useCallback(async () => {
+    try {
+      const res = await fetch("/api/messages/agents", { cache: "no-store" });
+      const data = await res.json();
+      if (Array.isArray(data.agents)) setAgentList(data.agents);
+    } catch {
+      /* the prompt shows an empty list until it loads */
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!mounted) return;
+    fetchAgents();
+    try {
+      const s = JSON.parse(localStorage.getItem("admin_session") || "{}");
+      setIsAdmin(/^(admin|zayn)$/i.test(String(s.username || "").trim()));
+    } catch {
+      setIsAdmin(false);
+    }
+  }, [mounted, fetchAgents]);
+
+  // A name saved on this computer before the list existed (lowercase, typo): fix it or pick again
+  useEffect(() => {
+    if (!agentName || !agentList.length || agentList.includes(agentName))
+      return;
+    const match = agentList.find(
+      (a) => a.toLowerCase() === agentName.toLowerCase(),
+    );
+    if (match) saveAgentName(match);
+    else {
+      localStorage.removeItem("agent_name");
+      setAgentName("");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentName, agentList]);
 
   const claimThread = async (convId: string) => {
     if (!agentName) {
@@ -1192,6 +1239,40 @@ export default function MessageStoredPage() {
       if (!res.ok) {
         alert(data.error || "Could not claim this chat.");
       }
+      await fetchClaims();
+    } finally {
+      setClaiming(false);
+    }
+  };
+
+  // Another agent's chat: only after they agreed (asked every time)
+  const takeOverThread = async (convId: string) => {
+    if (!agentName) {
+      setNameInput("");
+      setShowNamePrompt(true);
+      return;
+    }
+    const owner = claims[convId]?.agentName;
+    if (!owner) return;
+    if (
+      !confirm(
+        `${owner} is handling this chat.\n\nDid you already talk to ${owner}, and are they OK with you taking it over?\n\nPress OK only if they agreed.`,
+      )
+    )
+      return;
+    setClaiming(true);
+    try {
+      const res = await fetch("/api/messages/claims", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          conversationId: convId,
+          agentName,
+          takeover: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) alert(data.error || "Could not take over this chat.");
       await fetchClaims();
     } finally {
       setClaiming(false);
@@ -4101,6 +4182,29 @@ export default function MessageStoredPage() {
                               {t.preview}
                             </p>
                           )}
+                          {t.conv &&
+                            needsReply(t.conv, now, replyVerdicts) &&
+                            now - new Date(t.conv.lastMessageTime).getTime() >
+                              24 * 60 * 60 * 1000 && (
+                              <p className="text-[11px] font-semibold text-red-600 mt-1 leading-snug">
+                                ⏱ Not answered for{" "}
+                                {formatWaiting(
+                                  now -
+                                    new Date(t.conv.lastMessageTime).getTime(),
+                                )}
+                                . Reply, or Mark done if it&apos;s finished.
+                              </p>
+                            )}
+                          {now - new Date(t.claimedAt).getTime() >
+                            7 * 24 * 60 * 60 * 1000 && (
+                            <p className="text-[11px] font-semibold text-amber-600 mt-0.5">
+                              Claimed{" "}
+                              {formatWaiting(
+                                now - new Date(t.claimedAt).getTime(),
+                              )}{" "}
+                              ago. Still need it?
+                            </p>
+                          )}
                         </div>
                         <button
                           onClick={(e) => {
@@ -4266,12 +4370,28 @@ export default function MessageStoredPage() {
                               ✓ You&apos;re handling this
                             </button>
                           ) : (
-                            <span
-                              className="px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-300"
-                              title={`Claimed ${new Date(claims[selectedConversationId].claimedAt).toLocaleTimeString()}`}
-                            >
-                              {claims[selectedConversationId].agentName} is
-                              handling this
+                            <span className="flex items-center gap-1.5">
+                              <span
+                                className="px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-300"
+                                title={`Claimed ${new Date(claims[selectedConversationId].claimedAt).toLocaleString()}${
+                                  claims[selectedConversationId].previousAgent
+                                    ? ` (taken over from ${claims[selectedConversationId].previousAgent})`
+                                    : ""
+                                }`}
+                              >
+                                {claims[selectedConversationId].agentName} is
+                                handling this
+                              </span>
+                              <button
+                                onClick={() =>
+                                  takeOverThread(selectedConversationId)
+                                }
+                                disabled={claiming}
+                                className="px-2.5 py-1.5 rounded-full text-xs font-semibold bg-white text-gray-600 border border-gray-300 hover:bg-amber-50 hover:text-amber-800 hover:border-amber-300 transition-colors disabled:opacity-50"
+                                title="Take this chat over (ask them first)"
+                              >
+                                Take over
+                              </button>
                             </span>
                           )
                         ) : (
@@ -6415,38 +6535,56 @@ export default function MessageStoredPage() {
           <div className="fixed inset-0 backdrop-blur-sm bg-black/40 flex items-center justify-center p-4 z-50">
             <div className="bg-white rounded-2xl shadow-xl p-6 w-full max-w-sm">
               <h3 className="text-lg font-bold text-gray-900 mb-1">
-                {agentName ? "Switch agent" : "What's your name?"}
+                {agentName ? "Switch agent" : "Who are you?"}
               </h3>
               <p className="text-sm text-gray-500 mb-4">
                 {agentName
-                  ? "Taking over this station? Enter your name — claims already made stay with whoever made them."
-                  : "Shown to other agents so nobody doubles up on the same chat."}
+                  ? "Taking over this station? Pick your name. Claims already made stay with whoever made them."
+                  : "Pick your name. It's shown to other agents so nobody doubles up on the same chat."}
               </p>
-              <input
-                type="text"
+              <select
                 value={nameInput}
                 onChange={(e) => setNameInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && nameInput.trim()) {
-                    const n = nameInput.trim();
-                    saveAgentName(n);
-                    setShowNamePrompt(false);
-                    if (selectedConversationId) {
-                      fetch("/api/messages/claims", {
+                autoFocus
+                className="w-full px-3.5 py-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 mb-3"
+              >
+                <option value="">Select your name…</option>
+                {agentList.map((a) => (
+                  <option key={a} value={a}>
+                    {a}
+                  </option>
+                ))}
+              </select>
+              {isAdmin && (
+                <div className="flex gap-2 mb-4">
+                  <input
+                    value={newAgent}
+                    onChange={(e) => setNewAgent(e.target.value)}
+                    placeholder="Add a new agent (Admin)"
+                    className="flex-1 px-3 py-2 text-sm bg-white border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={!newAgent.trim()}
+                    onClick={async () => {
+                      const res = await fetch("/api/messages/agents", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                          conversationId: selectedConversationId,
-                          agentName: n,
-                        }),
-                      }).then(fetchClaims);
-                    }
-                  }
-                }}
-                placeholder="e.g. Zayn"
-                autoFocus
-                className="w-full px-3.5 py-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 mb-4"
-              />
+                        body: JSON.stringify({ name: newAgent }),
+                      });
+                      const d = await res.json().catch(() => ({}));
+                      if (!res.ok)
+                        return alert(d.error || "Couldn't add the agent.");
+                      setNewAgent("");
+                      await fetchAgents();
+                      if (d.name) setNameInput(d.name);
+                    }}
+                    className="px-3 py-2 text-sm rounded-xl bg-gray-900 text-white font-semibold disabled:opacity-40"
+                  >
+                    Add
+                  </button>
+                </div>
+              )}
               <div className="flex gap-2">
                 <button
                   onClick={() => setShowNamePrompt(false)}
@@ -6455,23 +6593,29 @@ export default function MessageStoredPage() {
                   Cancel
                 </button>
                 <button
-                  onClick={() => {
-                    const n = nameInput.trim();
+                  onClick={async () => {
+                    const n = nameInput;
                     if (!n) return;
                     saveAgentName(n);
                     setShowNamePrompt(false);
-                    if (selectedConversationId) {
-                      fetch("/api/messages/claims", {
+                    if (
+                      selectedConversationId &&
+                      !claims[selectedConversationId]
+                    ) {
+                      const res = await fetch("/api/messages/claims", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({
                           conversationId: selectedConversationId,
                           agentName: n,
                         }),
-                      }).then(fetchClaims);
+                      });
+                      const d = await res.json().catch(() => ({}));
+                      if (!res.ok && d.error) alert(d.error);
+                      fetchClaims();
                     }
                   }}
-                  disabled={!nameInput.trim()}
+                  disabled={!nameInput}
                   className="flex-1 text-sm px-4 py-2.5 rounded-xl bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50"
                 >
                   Save &amp; Claim
