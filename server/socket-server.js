@@ -233,6 +233,7 @@ app.post('/notify/documents-received', async (req, res) => {
       return res.status(400).json({ error: 'requestId required' });
     }
     const sent = await sendDocumentsReceivedSMS({ _id: new ObjectId(requestId) });
+    processDocumentEmails().catch(e => console.error('❌ Document email sweep:', e.message)); // right away, don't wait 5 min
     res.json({ success: true, sent });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -875,6 +876,79 @@ async function sendDocumentsReceivedSMS(filter) {
   return true;
 }
 
+// Office emails for document requests. Railway can't send email, so Vercel does it.
+async function sendDocumentEmail(kind, req) {
+  if (!process.env.CRON_SECRET) {
+    console.warn('⚠️ CRON_SECRET not set — document email skipped');
+    return false;
+  }
+  try {
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://www.texaspremiumins.com';
+    const res = await fetch(`${appUrl}/api/documents-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.CRON_SECRET}` },
+      body: JSON.stringify({
+        kind, // 'received' | 'expired'
+        customerName: req.customerName,
+        customerPhone: req.customerPhone,
+        language: req.language,
+        createdBy: req.createdBy || null,
+        createdAt: req.createdAt,
+        expiresAt: req.expiresAt,
+        link: docLink(req),
+        items: (req.items || []).map(i => ({ label: i.labelEn || i.labelEs, uploaded: docItemUploaded(i) })),
+      }),
+    });
+    if (!res.ok) {
+      console.error(`❌ Document ${kind} email: HTTP ${res.status}`);
+      return false;
+    }
+    console.log(`📧 Document ${kind} email sent for ${req.customerName}`);
+    return true;
+  } catch (err) {
+    console.error(`❌ Document ${kind} email failed:`, err.message);
+    return false;
+  }
+}
+
+// Each email is claimed before it's sent (so the trigger and the sweep never both send),
+// and released if the send fails, so the next sweep retries.
+async function processDocumentEmails() {
+  if (!documentRequestsCollection) return;
+  const now = new Date();
+  const recent = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000);
+  const jobs = [
+    {
+      kind: 'received',
+      field: 'allReceivedEmailFor',
+      source: '$allReceivedAt',
+      filter: { completedAt: null, allReceivedAt: { $gte: recent } },
+    },
+    {
+      kind: 'expired',
+      field: 'expiredEmailFor',
+      source: '$expiresAt',
+      filter: { completedAt: null, allReceivedAt: null, expiresAt: { $lte: now, $gte: recent } },
+    },
+  ];
+  for (const job of jobs) {
+    for (let n = 0; n < 20; n++) {
+      const req = await documentRequestsCollection.findOneAndUpdate(
+        { ...job.filter, $expr: { $ne: [`$${job.field}`, job.source] } },
+        [{ $set: { [job.field]: job.source } }],
+        { returnDocument: 'after' },
+      );
+      if (!req) break;
+      if (job.kind === 'expired' && (req.items || []).every(docItemUploaded)) continue;
+      const ok = await sendDocumentEmail(job.kind, req);
+      if (!ok) {
+        await documentRequestsCollection.updateOne({ _id: req._id }, { $unset: { [job.field]: '' } });
+        break; // Vercel / Gmail is down: try again on the next sweep
+      }
+    }
+  }
+}
+
 async function processDocumentReminders() {
   if (!documentRequestsCollection) return;
   try {
@@ -884,6 +958,9 @@ async function processDocumentReminders() {
       .limit(20)
       .toArray();
     for (const r of pendingReceived) await sendDocumentsReceivedSMS({ _id: r._id });
+
+    // Office emails: all uploaded / link expired with items missing (any hour, any day)
+    await processDocumentEmails();
 
     const now = new Date();
     const nowDec = getCSTTimeDecimal(now);
