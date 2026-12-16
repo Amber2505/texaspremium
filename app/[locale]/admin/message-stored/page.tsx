@@ -1190,7 +1190,10 @@ export default function MessageStoredPage() {
     try {
       const res = await fetch("/api/messages/agents", { cache: "no-store" });
       const data = await res.json();
-      if (Array.isArray(data.agents)) setAgentList(data.agents);
+      if (Array.isArray(data.agents))
+        setAgentList(
+          data.agents.filter((a: unknown) => typeof a === "string" && a),
+        );
     } catch {
       /* the prompt shows an empty list until it loads */
     }

@@ -1,14 +1,15 @@
+// app/api/messages/agents/route.ts
 import { NextRequest, NextResponse } from "next/server";
 import clientPromise from "@/lib/mongodb";
 
 // The list everyone picks from. Seeded once; Admin adds new names from the Messages page.
-const DEFAULT_AGENTS = ["Janette", "Paola", "Sarim", "Vivi", "Zayn"];
+const DEFAULT_AGENTS = ["Janette", "Paola", "Sarim", "Viviana", "Zayn"];
 const nice = (s: string) =>
   String(s || "").trim().replace(/\s+/g, " ").toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
 
 async function agentsCollection() {
   const client = await clientPromise;
-  return client.db("db").collection("message_agents");
+  return client.db("db").collection("message_agents"); // just the dropdown names — NOT the claims
 }
 
 export async function GET() {
