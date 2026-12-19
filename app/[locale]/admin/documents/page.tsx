@@ -1453,42 +1453,36 @@ export default function DocumentsPage() {
       {/* Mark completed confirmation */}
       {confirmComplete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm p-4">
-          <div className="bg-white rounded-2xl shadow-xl border border-gray-100 p-6 w-full max-w-md">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 rounded-xl bg-emerald-50 flex items-center justify-center flex-shrink-0">
-                <Check className="w-5 h-5 text-emerald-600" />
+          <div className="bg-white rounded-xl shadow-xl w-full max-w-md p-6">
+            <div className="flex items-center gap-3 mb-5">
+              <div className="w-12 h-12 bg-gradient-to-r from-red-700 to-blue-800 rounded-full flex items-center justify-center flex-shrink-0">
+                <Check className="w-6 h-6 text-white" />
               </div>
               <div className="min-w-0">
-                <p className="text-sm font-semibold text-gray-800">
-                  Mark as completed?
-                </p>
-                <p className="text-xs text-gray-400 truncate">
+                <h3 className="text-lg font-bold text-gray-900">
+                  Mark as completed
+                </h3>
+                <p className="text-sm text-gray-500 truncate">
                   {confirmComplete.customerName} ·{" "}
                   {formatPhone(confirmComplete.customerPhone)}
                 </p>
               </div>
             </div>
-            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 mb-3">
-              <p className="text-sm text-amber-900 font-semibold mb-1">
-                Before you continue
-              </p>
-              <p className="text-xs text-amber-900 leading-relaxed">
-                Please make sure everything on the policy is done and nothing is
-                missing.
-              </p>
-            </div>
-            <p className="text-xs text-gray-500 leading-relaxed mb-5">
-              ⭐ The customer will get a thank-you text asking them to leave a
-              Google review (in{" "}
-              {confirmComplete.language === "es" ? "Spanish" : "English"}),
-              unless they already got one recently.
+
+            <p className="text-sm text-gray-700 mb-2">
+              Please make sure everything on the policy is good and nothing else
+              is missing.
             </p>
-            <div className="flex gap-2">
+            <p className="text-sm text-gray-500 mb-6">
+              The customer will get a text asking them to leave a Google review.
+            </p>
+
+            <div className="flex gap-3">
               <button
                 onClick={() => setConfirmComplete(null)}
-                className="flex-1 text-sm px-4 py-2.5 rounded-xl border border-gray-200 text-gray-500 hover:bg-gray-50 font-medium"
+                className="flex-1 px-6 py-3 bg-white text-gray-600 rounded-lg font-medium border border-gray-200 hover:bg-gray-50 transition"
               >
-                Not yet
+                Cancel
               </button>
               <button
                 onClick={() => {
@@ -1496,9 +1490,9 @@ export default function DocumentsPage() {
                   setConfirmComplete(null);
                   markCompleted(row);
                 }}
-                className="flex-1 flex items-center justify-center gap-1.5 text-sm px-4 py-2.5 rounded-xl bg-emerald-600 text-white font-semibold hover:bg-emerald-700"
+                className="flex-1 px-6 py-3 bg-gradient-to-r from-red-700 to-blue-800 text-white rounded-lg font-medium hover:opacity-90 transition flex items-center justify-center gap-2"
               >
-                <Check className="w-4 h-4" /> Yes, everything&apos;s good
+                <Check className="w-5 h-5" /> Mark completed
               </button>
             </div>
           </div>
