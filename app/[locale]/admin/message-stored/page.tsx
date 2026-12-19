@@ -820,6 +820,8 @@ export default function MessageStoredPage() {
   const [removeAgent, setRemoveAgent] = useState<string | null>(null);
   const [removeCode, setRemoveCode] = useState("");
   const [removeError, setRemoveError] = useState("");
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [adding, setAdding] = useState(false);
   const [claiming, setClaiming] = useState(false);
 
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
@@ -1285,6 +1287,54 @@ export default function MessageStoredPage() {
     } finally {
       setClaiming(false);
     }
+  };
+
+  // Admin: remove an ex-employee (their chats move to Zayn) — needs the admin code
+  const removeAgentNow = async () => {
+    if (!removeAgent || !removeCode.trim()) return;
+    const res = await fetch("/api/messages/agents", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: removeAgent, code: removeCode }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (res.status === 403) {
+      setRemoveError("Incorrect code.");
+      setRemoveCode("");
+      return;
+    }
+    if (!res.ok) return setRemoveError(d.error || "Couldn't remove.");
+    if (nameInput === removeAgent) setNameInput("");
+    alert(
+      `${removeAgent} removed. ${d.moved ?? 0} open chat${d.moved === 1 ? "" : "s"} moved to ${d.movedTo || "Zayn"}.`,
+    );
+    setRemoveAgent(null);
+    setRemoveCode("");
+    await fetchAgents();
+    await fetchClaims();
+  };
+
+  // Admin: add a new agent — needs the admin code
+  const addAgentNow = async () => {
+    if (!newAgent.trim() || !newAgentCode.trim()) return;
+    const res = await fetch("/api/messages/agents", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: newAgent, code: newAgentCode }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (res.status === 403) {
+      setNewAgentError("Incorrect code.");
+      setNewAgentCode("");
+      return;
+    }
+    if (!res.ok) return setNewAgentError(d.error || "Couldn't add.");
+    setNewAgent("");
+    setNewAgentCode("");
+    setAdding(false);
+    await fetchAgents();
+    if (d.name) setNameInput(d.name);
+    setPickerOpen(false);
   };
 
   const [showMyQueue, setShowMyQueue] = useState(true);
@@ -6550,185 +6600,211 @@ export default function MessageStoredPage() {
                   ? "Taking over this station? Pick your name. Claims already made stay with whoever made them."
                   : "Pick your name. It's shown to other agents so nobody doubles up on the same chat."}
               </p>
-              <select
-                value={nameInput}
-                onChange={(e) => setNameInput(e.target.value)}
-                autoFocus
-                className="w-full px-3.5 py-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 mb-3"
-              >
-                <option value="">Select your name…</option>
-                {agentList.map((a) => (
-                  <option key={a} value={a}>
-                    {a}
-                  </option>
-                ))}
-              </select>
-              {isAdmin && (
-                <div className="mb-4 space-y-2">
-                  <input
-                    value={newAgent}
-                    onChange={(e) => {
-                      setNewAgent(e.target.value);
-                      setNewAgentError("");
-                    }}
-                    placeholder="Add a new agent (Admin)"
-                    className="w-full px-3 py-2 text-sm bg-white border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
-                  />
-                  {newAgent.trim() && (
-                    <div className="flex gap-2">
-                      <input
-                        type="password"
-                        autoComplete="off"
-                        data-lpignore="true"
-                        data-1p-ignore
-                        value={newAgentCode}
-                        onChange={(e) => {
-                          setNewAgentCode(e.target.value);
-                          setNewAgentError("");
-                        }}
-                        placeholder="Admin code"
-                        className="flex-1 px-3 py-2 text-sm bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
-                      />
-                      <button
-                        type="button"
-                        disabled={!newAgentCode.trim()}
-                        onClick={async () => {
-                          const res = await fetch("/api/messages/agents", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({
-                              name: newAgent,
-                              code: newAgentCode,
-                            }),
-                          });
-                          const d = await res.json().catch(() => ({}));
-                          if (res.status === 403) {
-                            setNewAgentError("Incorrect code. Try again.");
-                            setNewAgentCode("");
-                            return;
-                          }
-                          if (!res.ok) {
-                            setNewAgentError(
-                              d.error || "Couldn't add the agent.",
-                            );
-                            return;
-                          }
-                          setNewAgent("");
-                          setNewAgentCode("");
-                          await fetchAgents();
-                          if (d.name) setNameInput(d.name);
-                        }}
-                        className="px-3 py-2 text-sm rounded-xl bg-gray-900 text-white font-semibold disabled:opacity-40"
-                      >
-                        Add
-                      </button>
-                    </div>
-                  )}
-                  {newAgentError && (
-                    <p className="text-xs text-rose-600">{newAgentError}</p>
-                  )}
+              {/* Name picker — Admin sees × to remove and "+ Add agent" at the bottom */}
+              <div className="relative mb-4">
+                <button
+                  type="button"
+                  onClick={() => setPickerOpen((o) => !o)}
+                  className="w-full flex items-center justify-between px-3.5 py-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl hover:border-gray-300 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                >
+                  <span
+                    className={
+                      nameInput ? "text-gray-900 font-medium" : "text-gray-400"
+                    }
+                  >
+                    {nameInput || "Select your name…"}
+                  </span>
+                  <svg
+                    className={`w-4 h-4 text-gray-400 transition-transform ${pickerOpen ? "rotate-180" : ""}`}
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M19 9l-7 7-7-7"
+                    />
+                  </svg>
+                </button>
 
-                  {/* Remove an ex-employee */}
-                  <div className="pt-2 border-t border-gray-100">
-                    <p className="text-[11px] font-semibold text-gray-400 uppercase tracking-wide mb-1.5">
-                      Remove an agent
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {agentList.map((a) => (
+                {pickerOpen && (
+                  <div className="absolute z-10 mt-1 w-full bg-white border border-gray-200 rounded-xl shadow-lg overflow-hidden">
+                    <div className="max-h-64 overflow-y-auto py-1">
+                      {agentList.map((a) =>
+                        removeAgent === a ? (
+                          <div
+                            key={a}
+                            className="px-3 py-2 bg-rose-50 space-y-1.5"
+                          >
+                            <p className="text-xs text-rose-700">
+                              Remove <strong>{a}</strong>? Their open chats move
+                              to Zayn.
+                            </p>
+                            <div className="flex gap-1.5">
+                              <input
+                                type="password"
+                                autoFocus
+                                autoComplete="off"
+                                data-lpignore="true"
+                                data-1p-ignore
+                                value={removeCode}
+                                onChange={(e) => {
+                                  setRemoveCode(e.target.value);
+                                  setRemoveError("");
+                                }}
+                                onKeyDown={(e) =>
+                                  e.key === "Enter" && removeAgentNow()
+                                }
+                                placeholder="Admin code"
+                                className="flex-1 min-w-0 px-2.5 py-1.5 text-sm bg-white border border-rose-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                              />
+                              <button
+                                type="button"
+                                onClick={removeAgentNow}
+                                disabled={!removeCode.trim()}
+                                className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-rose-600 text-white disabled:opacity-40"
+                              >
+                                Remove
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setRemoveAgent(null)}
+                                className="px-2 py-1.5 text-xs rounded-lg text-gray-500 hover:bg-white"
+                                title="Cancel"
+                              >
+                                ✕
+                              </button>
+                            </div>
+                            {removeError && (
+                              <p className="text-[11px] text-rose-600">
+                                {removeError}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <div
+                            key={a}
+                            className="flex items-center hover:bg-gray-50"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNameInput(a);
+                                setPickerOpen(false);
+                              }}
+                              className={`flex-1 text-left px-3.5 py-2 text-sm ${
+                                nameInput === a
+                                  ? "font-semibold text-emerald-700"
+                                  : "text-gray-800"
+                              }`}
+                            >
+                              {a} {nameInput === a && "✓"}
+                            </button>
+                            {isAdmin && a !== "Zayn" && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRemoveAgent(a);
+                                  setRemoveCode("");
+                                  setRemoveError("");
+                                  setAdding(false);
+                                }}
+                                className="px-3 py-2 text-gray-300 hover:text-rose-600 text-base leading-none"
+                                title={`Remove ${a}`}
+                              >
+                                ×
+                              </button>
+                            )}
+                          </div>
+                        ),
+                      )}
+                    </div>
+
+                    {isAdmin &&
+                      (adding ? (
+                        <div className="border-t border-gray-100 px-3 py-2 bg-gray-50 space-y-1.5">
+                          <input
+                            autoFocus
+                            value={newAgent}
+                            onChange={(e) => {
+                              setNewAgent(e.target.value);
+                              setNewAgentError("");
+                            }}
+                            placeholder="New agent's first name"
+                            className="w-full px-2.5 py-1.5 text-sm bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                          />
+                          <div className="flex gap-1.5">
+                            <input
+                              type="password"
+                              autoComplete="off"
+                              data-lpignore="true"
+                              data-1p-ignore
+                              value={newAgentCode}
+                              onChange={(e) => {
+                                setNewAgentCode(e.target.value);
+                                setNewAgentError("");
+                              }}
+                              onKeyDown={(e) =>
+                                e.key === "Enter" && addAgentNow()
+                              }
+                              placeholder="Admin code"
+                              className="flex-1 min-w-0 px-2.5 py-1.5 text-sm bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                            />
+                            <button
+                              type="button"
+                              onClick={addAgentNow}
+                              disabled={
+                                !newAgent.trim() || !newAgentCode.trim()
+                              }
+                              className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white disabled:opacity-40"
+                            >
+                              Add
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAdding(false);
+                                setNewAgent("");
+                                setNewAgentCode("");
+                                setNewAgentError("");
+                              }}
+                              className="px-2 py-1.5 text-xs rounded-lg text-gray-500 hover:bg-white"
+                              title="Cancel"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                          {newAgentError && (
+                            <p className="text-[11px] text-rose-600">
+                              {newAgentError}
+                            </p>
+                          )}
+                        </div>
+                      ) : (
                         <button
-                          key={a}
                           type="button"
                           onClick={() => {
-                            setRemoveAgent(a);
-                            setRemoveCode("");
-                            setRemoveError("");
+                            setAdding(true);
+                            setRemoveAgent(null);
                           }}
-                          className={`inline-flex items-center gap-1 pl-2 pr-1.5 py-0.5 rounded-full text-xs border transition ${
-                            removeAgent === a
-                              ? "bg-rose-50 border-rose-300 text-rose-700"
-                              : "bg-white border-gray-200 text-gray-600 hover:border-rose-300 hover:text-rose-600"
-                          }`}
+                          className="w-full border-t border-gray-100 text-left px-3.5 py-2 text-sm font-semibold text-emerald-700 hover:bg-emerald-50"
                         >
-                          {a} <span className="font-bold">×</span>
+                          + Add agent
                         </button>
                       ))}
-                    </div>
-                    {removeAgent && (
-                      <div className="mt-2 space-y-1.5">
-                        <p className="text-xs text-gray-500">
-                          Remove <strong>{removeAgent}</strong> from the list?
-                          All their open chats move to <strong>Zayn</strong>.
-                        </p>
-                        <div className="flex gap-2">
-                          <input
-                            type="password"
-                            autoComplete="off"
-                            data-lpignore="true"
-                            data-1p-ignore
-                            value={removeCode}
-                            onChange={(e) => {
-                              setRemoveCode(e.target.value);
-                              setRemoveError("");
-                            }}
-                            placeholder="Admin code"
-                            className="flex-1 px-3 py-2 text-sm bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setRemoveAgent(null)}
-                            className="px-3 py-2 text-sm rounded-xl border border-gray-200 text-gray-500"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            type="button"
-                            disabled={!removeCode.trim()}
-                            onClick={async () => {
-                              const res = await fetch("/api/messages/agents", {
-                                method: "DELETE",
-                                headers: { "Content-Type": "application/json" },
-                                body: JSON.stringify({
-                                  name: removeAgent,
-                                  code: removeCode,
-                                }),
-                              });
-                              const d = await res.json().catch(() => ({}));
-                              if (res.status === 403) {
-                                setRemoveError("Incorrect code. Try again.");
-                                setRemoveCode("");
-                                return;
-                              }
-                              if (!res.ok) {
-                                setRemoveError(
-                                  d.error || "Couldn't remove the agent.",
-                                );
-                                return;
-                              }
-                              if (nameInput === removeAgent) setNameInput("");
-                              alert(
-                                `${removeAgent} removed. ${d.moved ?? 0} open chat${d.moved === 1 ? "" : "s"} moved to ${d.movedTo || "Zayn"}.`,
-                              );
-                              setRemoveAgent(null);
-                              setRemoveCode("");
-                              await fetchAgents();
-                              await fetchClaims();
-                            }}
-                            className="px-3 py-2 text-sm rounded-xl bg-rose-600 text-white font-semibold disabled:opacity-40"
-                          >
-                            Remove
-                          </button>
-                        </div>
-                        {removeError && (
-                          <p className="text-xs text-rose-600">{removeError}</p>
-                        )}
-                      </div>
-                    )}
                   </div>
-                </div>
-              )}
+                )}
+              </div>
               <div className="flex gap-2">
                 <button
-                  onClick={() => setShowNamePrompt(false)}
+                  onClick={() => {
+                    setShowNamePrompt(false);
+                    setPickerOpen(false);
+                    setAdding(false);
+                    setRemoveAgent(null);
+                  }}
                   className="flex-1 text-sm px-4 py-2.5 rounded-xl border border-gray-200 text-gray-500 hover:bg-gray-50 font-medium"
                 >
                   Cancel
