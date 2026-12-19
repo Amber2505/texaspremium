@@ -4,6 +4,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { requestsCollection } from "@/lib/documentRequests";
+import { maybeSendReview } from "@/lib/reviewRequests";
 
 export const runtime = "nodejs";
 
@@ -29,7 +30,27 @@ export async function POST(
     const res = await col.updateOne({ _id: new ObjectId(id) }, update);
     if (!res.matchedCount)
       return NextResponse.json({ error: "Not found" }, { status: 404 });
-    return NextResponse.json({ success: true });
+
+    // Completed → thank the customer and ask for a Google review (rules in lib/reviewRequests)
+    let review: { sent: boolean; reason?: string; office?: string } = { sent: false };
+    if (!body.undo) {
+      try {
+        const doc = await col.findOne({ _id: new ObjectId(id) });
+        if (doc) {
+          review = await maybeSendReview({
+            requestId: id,
+            phone: doc.customerPhone,
+            customerName: doc.customerName,
+            language: doc.language === "es" ? "es" : "en",
+            by: body.by ? String(body.by).slice(0, 60) : null,
+            origin: req.nextUrl.origin,
+          });
+        }
+      } catch (e) {
+        console.error("Review request error:", e); // never blocks completing
+      }
+    }
+    return NextResponse.json({ success: true, review });
   } catch (e) {
     console.error("Complete document request error:", e);
     return NextResponse.json(
