@@ -248,6 +248,10 @@ export default function DocumentsPage() {
     completed: 0,
   });
   const [completingId, setCompletingId] = useState<string | null>(null);
+  // "Are you sure?" before Mark completed (it texts the customer a review request)
+  const [confirmComplete, setConfirmComplete] = useState<RequestRow | null>(
+    null,
+  );
   const [search, setSearch] = useState("");
   const [listLoading, setListLoading] = useState(false);
   const [copiedRowId, setCopiedRowId] = useState<string | null>(null);
@@ -1343,7 +1347,7 @@ export default function DocumentsPage() {
                               </button>
                             ) : (
                               <button
-                                onClick={() => markCompleted(r)}
+                                onClick={() => setConfirmComplete(r)}
                                 disabled={completingId === r.id || up === 0}
                                 title={
                                   up === 0
@@ -1445,6 +1449,61 @@ export default function DocumentsPage() {
           )}
         </div>
       </div>
+
+      {/* Mark completed confirmation */}
+      {confirmComplete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm p-4">
+          <div className="bg-white rounded-2xl shadow-xl border border-gray-100 p-6 w-full max-w-md">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 flex items-center justify-center flex-shrink-0">
+                <Check className="w-5 h-5 text-emerald-600" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-gray-800">
+                  Mark as completed?
+                </p>
+                <p className="text-xs text-gray-400 truncate">
+                  {confirmComplete.customerName} ·{" "}
+                  {formatPhone(confirmComplete.customerPhone)}
+                </p>
+              </div>
+            </div>
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 mb-3">
+              <p className="text-sm text-amber-900 font-semibold mb-1">
+                Before you continue
+              </p>
+              <p className="text-xs text-amber-900 leading-relaxed">
+                Please make sure everything on the policy is done and nothing is
+                missing.
+              </p>
+            </div>
+            <p className="text-xs text-gray-500 leading-relaxed mb-5">
+              ⭐ The customer will get a thank-you text asking them to leave a
+              Google review (in{" "}
+              {confirmComplete.language === "es" ? "Spanish" : "English"}),
+              unless they already got one recently.
+            </p>
+            <div className="flex gap-2">
+              <button
+                onClick={() => setConfirmComplete(null)}
+                className="flex-1 text-sm px-4 py-2.5 rounded-xl border border-gray-200 text-gray-500 hover:bg-gray-50 font-medium"
+              >
+                Not yet
+              </button>
+              <button
+                onClick={() => {
+                  const row = confirmComplete;
+                  setConfirmComplete(null);
+                  markCompleted(row);
+                }}
+                className="flex-1 flex items-center justify-center gap-1.5 text-sm px-4 py-2.5 rounded-xl bg-emerald-600 text-white font-semibold hover:bg-emerald-700"
+              >
+                <Check className="w-4 h-4" /> Yes, everything&apos;s good
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Delete confirmation */}
       {deleteTarget && (

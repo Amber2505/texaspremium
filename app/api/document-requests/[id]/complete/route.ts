@@ -1,7 +1,7 @@
 // app/api/document-requests/[id]/complete/route.ts
 // Agent marks a request done (or undoes it). Done = moves to Completed and
 // the customer stops getting reminder texts.
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { requestsCollection } from "@/lib/documentRequests";
 import { maybeSendReview } from "@/lib/reviewRequests";
@@ -31,26 +31,30 @@ export async function POST(
     if (!res.matchedCount)
       return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-    // Completed → thank the customer and ask for a Google review (rules in lib/reviewRequests)
-    let review: { sent: boolean; reason?: string; office?: string } = { sent: false };
+        // Completed → thank the customer and ask for a Google review (rules in lib/reviewRequests).
+    // Runs after the response is sent, so the agent's click is instant.
     if (!body.undo) {
-      try {
-        const doc = await col.findOne({ _id: new ObjectId(id) });
-        if (doc) {
-          review = await maybeSendReview({
+      const origin = req.nextUrl.origin;
+      const by = body.by ? String(body.by).slice(0, 60) : null;
+      after(async () => {
+        try {
+          const doc = await col.findOne({ _id: new ObjectId(id) });
+          if (!doc) return;
+          const r = await maybeSendReview({
             requestId: id,
             phone: doc.customerPhone,
             customerName: doc.customerName,
             language: doc.language === "es" ? "es" : "en",
-            by: body.by ? String(body.by).slice(0, 60) : null,
-            origin: req.nextUrl.origin,
+            by,
+            origin,
           });
+          console.log(`Review text for ${id}:`, r);
+        } catch (e) {
+          console.error("Review request error:", e); // never blocks completing
         }
-      } catch (e) {
-        console.error("Review request error:", e); // never blocks completing
-      }
+      });
     }
-    return NextResponse.json({ success: true, review });
+    return NextResponse.json({ success: true });
   } catch (e) {
     console.error("Complete document request error:", e);
     return NextResponse.json(

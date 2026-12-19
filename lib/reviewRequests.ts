@@ -15,11 +15,6 @@ import clientPromise from "@/lib/mongodb";
 
 const GAP_DAYS = 60;
 
-const DEFAULT_LINKS = [
-  { name: "Casa View", url: "https://g.page/r/CW2SBSV9K9itEBM/review" },
-  { name: "Farmers Branch", url: "https://g.page/r/CchteyMRJpRkEBM/review" },
-];
-
 let indexesReady = false;
 
 async function collections() {
@@ -32,10 +27,6 @@ async function collections() {
       log.createIndex({ token: 1 }, { unique: true }),
       log.createIndex({ phone: 1, linkId: 1 }, { unique: true }), // once per office per customer
     ]).catch((e) => console.error("review_requests index:", e));
-    if ((await links.countDocuments()) === 0) {
-      const now = new Date();
-      await links.insertMany(DEFAULT_LINKS.map((l) => ({ ...l, active: true, createdAt: now })));
-    }
     indexesReady = true;
   }
   return { links, log };
