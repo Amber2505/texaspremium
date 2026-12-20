@@ -59,6 +59,8 @@ type Receipt = {
   totalAmount: number;
   methods: string[];
   notes?: string;
+  csr?: string; // Matrix "CSR": who wrote the receipt
+  office?: string; // Matrix "Office"
 };
 
 type DaySummary = {
@@ -320,6 +322,10 @@ function processCSVToReceipts(rawRows: RawRow[]): Receipt[] {
       totalFees,
       totalAmount: totalPremium + totalFees,
       methods: [...new Set(parsed.map((r) => r.method))],
+      csr: (
+        rows.map((r) => (r["CSR"] || "").trim()).find(Boolean) || ""
+      ).replace(/\s+/g, " "),
+      office: rows.map((r) => (r["Office"] || "").trim()).find(Boolean) || "",
     });
   });
   return receipts;

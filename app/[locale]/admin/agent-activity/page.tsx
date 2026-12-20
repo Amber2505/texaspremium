@@ -137,6 +137,127 @@ function analyze(allSamples: Sample[]) {
   };
 }
 
+// ── Production (from Accounting receipts, Matrix "CSR" column) ──
+interface ProdReceipt {
+  dateKey: string;
+  csr?: string;
+  office?: string;
+  isVoided: boolean;
+  totalFees: number;
+  totalPremium: number;
+  rows: { policyNo: string; txType?: string }[];
+}
+interface Prod {
+  csr: string;
+  offices: string[];
+  newPol: number;
+  rewrites: number;
+  renewals: number;
+  payments: number;
+  endorsements: number;
+  fees: number;
+  premium: number;
+  receipts: number;
+}
+
+const titleCase = (s: string) =>
+  s.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+
+const money = (n: number) =>
+  new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 0,
+  }).format(n);
+
+function production(receipts: ProdReceipt[]): Prod[] {
+  const by = new Map<string, Prod>();
+  for (const r of receipts) {
+    if (r.isVoided) continue;
+    const csr =
+      titleCase((r.csr || "").replace(/\s+/g, " ").trim()) || "Not recorded";
+    const p = by.get(csr) || {
+      csr,
+      offices: [],
+      newPol: 0,
+      rewrites: 0,
+      renewals: 0,
+      payments: 0,
+      endorsements: 0,
+      fees: 0,
+      premium: 0,
+      receipts: 0,
+    };
+    p.receipts++;
+    p.fees += r.totalFees || 0;
+    p.premium += r.totalPremium || 0;
+    if (r.office && !p.offices.includes(r.office)) p.offices.push(r.office);
+    const seen = new Set<string>(); // one count per policy per type on a receipt
+    for (const row of r.rows || []) {
+      const t = (row.txType || "").toUpperCase();
+      if (!t || seen.has(`${t}_${row.policyNo}`)) continue;
+      seen.add(`${t}_${row.policyNo}`);
+      if (t === "NEW") p.newPol++;
+      else if (t === "RWR") p.rewrites++;
+      else if (t === "REN") p.renewals++;
+      else if (t === "INS") p.payments++;
+      else if (t === "END") p.endorsements++;
+    }
+    by.set(csr, p);
+  }
+  return [...by.values()].sort((a, b) => b.fees - a.fees);
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
+
+// Same day one month over (Mar 31 → Feb 28)
+function shiftMonth(key: string, by: number) {
+  const [y, m, d] = key.split("-").map(Number);
+  const first = new Date(y, m - 1 + by, 1);
+  const dim = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+  return `${first.getFullYear()}-${pad(first.getMonth() + 1)}-${pad(Math.min(d, dim))}`;
+}
+
+function monthsBetween(from: string, to: string) {
+  const out: string[] = [];
+  let [y, m] = from.split("-").map(Number);
+  const [ty, tm] = to.split("-").map(Number);
+  while ((y < ty || (y === ty && m <= tm)) && out.length < 24) {
+    out.push(`${y}-${pad(m)}`);
+    m++;
+    if (m > 12) {
+      m = 1;
+      y++;
+    }
+  }
+  return out;
+}
+
+const shortDate = (k: string) =>
+  new Date(k + "T12:00:00").toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+  });
+
+// Office is open Mon–Sat
+function openDays(y: number, m: number, from: number, to: number) {
+  let n = 0;
+  for (let d = from; d <= to; d++)
+    if (new Date(y, m - 1, d).getDay() !== 0) n++;
+  return n;
+}
+
+// How much bigger the full month should be than what's in so far
+function monthFactor(month: string, lastDataKey: string) {
+  if (!lastDataKey.startsWith(month)) return 1;
+  const [y, m] = month.split("-").map(Number);
+  const dim = new Date(y, m, 0).getDate();
+  const last = Number(lastDataKey.slice(8, 10));
+  if (last >= dim) return 1;
+  const done = openDays(y, m, 1, last);
+  return done ? openDays(y, m, 1, dim) / done : 1;
+}
+
 export default function AgentActivityPage() {
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [date, setDate] = useState(chicagoToday());
@@ -146,6 +267,15 @@ export default function AgentActivityPage() {
   const [hover, setHover] = useState<{ computer: string; seg: Segment } | null>(
     null,
   );
+  const thisMonthStart = chicagoToday().slice(0, 8) + "01";
+  const [from, setFrom] = useState(thisMonthStart);
+  const [to, setTo] = useState(chicagoToday());
+  const [prod, setProd] = useState<Prod[]>([]);
+  const [prodPrev, setProdPrev] = useState<Prod[]>([]);
+  const [prodLoading, setProdLoading] = useState(false);
+  const [lastDataDay, setLastDataDay] = useState("");
+  const [cmp, setCmp] = useState({ from: "", to: "", curTo: "" });
+  const [metric, setMetric] = useState<"fees" | "policies">("fees");
 
   useEffect(() => {
     const saved = localStorage.getItem("admin_session");
@@ -194,6 +324,42 @@ export default function AgentActivityPage() {
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isCheckingAuth, date]);
+
+  // The chosen range, and the same days one month earlier
+  useEffect(() => {
+    if (isCheckingAuth || !from || !to || from > to) return;
+    let cancelled = false;
+    setProdLoading(true);
+    const get = (m: string): Promise<ProdReceipt[]> =>
+      fetch(`/api/accounting/receipts?month=${m}`, { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : []))
+        .then((rs) => (Array.isArray(rs) ? rs : []))
+        .catch(() => []);
+    const range = async (a: string, b: string) =>
+      (await Promise.all(monthsBetween(a, b).map(get)))
+        .flat()
+        .filter((r) => r.dateKey >= a && r.dateKey <= b);
+
+    (async () => {
+      const cur = await range(from, to);
+      // Compare only through the last imported day, so both sides cover the same days
+      const last = cur.reduce((m, r) => (r.dateKey > m ? r.dateKey : m), "");
+      const end = last && last < to ? last : to;
+      const pf = shiftMonth(from, -1);
+      const pt = shiftMonth(end, -1);
+      const prev = await range(pf, pt);
+      if (cancelled) return;
+      setProd(production(cur));
+      setProdPrev(production(prev));
+      setLastDataDay(last);
+      setCmp({ from: pf, to: pt, curTo: end });
+    })()
+      .catch(() => {})
+      .finally(() => !cancelled && setProdLoading(false));
+    return () => {
+      cancelled = true;
+    };
+  }, [isCheckingAuth, from, to]);
 
   const rows = useMemo(
     () =>
@@ -277,6 +443,357 @@ export default function AgentActivityPage() {
                   />
                 </button>
               </div>
+            </div>
+
+            {/* Production: chosen range vs the same days last month */}
+            <div className="bg-white border border-gray-100 rounded-2xl p-5 mb-5">
+              <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
+                <div>
+                  <p className="font-semibold text-gray-900">Production</p>
+                  <p className="text-xs text-gray-400">
+                    From Accounting (Matrix CSR). Only as current as the last
+                    CSV import.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="date"
+                    value={from}
+                    max={to}
+                    onChange={(e) => e.target.value && setFrom(e.target.value)}
+                    className="px-2.5 py-1.5 text-sm border border-gray-200 rounded-lg bg-white"
+                  />
+                  <span className="text-sm text-gray-400">to</span>
+                  <input
+                    type="date"
+                    value={to}
+                    min={from}
+                    max={chicagoToday()}
+                    onChange={(e) => e.target.value && setTo(e.target.value)}
+                    className="px-2.5 py-1.5 text-sm border border-gray-200 rounded-lg bg-white"
+                  />
+                  <button
+                    onClick={() => {
+                      setFrom(thisMonthStart);
+                      setTo(chicagoToday());
+                    }}
+                    className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50"
+                  >
+                    This month
+                  </button>
+                  <button
+                    onClick={() => {
+                      const s = shiftMonth(thisMonthStart, -1);
+                      const dim = new Date(
+                        Number(s.slice(0, 4)),
+                        Number(s.slice(5, 7)),
+                        0,
+                      ).getDate();
+                      setFrom(s);
+                      setTo(`${s.slice(0, 8)}${pad(dim)}`);
+                    }}
+                    className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50"
+                  >
+                    Last month
+                  </button>
+                </div>
+              </div>
+
+              {prodLoading ? (
+                <div className="flex justify-center py-10">
+                  <Loader2 className="w-6 h-6 animate-spin text-gray-300" />
+                </div>
+              ) : prod.length === 0 ? (
+                <p className="text-sm text-gray-400 py-6 text-center">
+                  No receipts imported for these dates.
+                </p>
+              ) : (
+                (() => {
+                  const month = from.slice(0, 7);
+                  const curEnd = cmp.curTo || to;
+                  const monthToDate =
+                    from === `${month}-01` &&
+                    month === chicagoToday().slice(0, 7) &&
+                    to >= curEnd;
+                  const f = monthToDate ? monthFactor(month, lastDataDay) : 1;
+                  const showProj = f > 1.001;
+
+                  const val = (p?: Prod) =>
+                    !p ? 0 : metric === "fees" ? p.fees : p.newPol + p.rewrites;
+                  const show = (n: number) =>
+                    metric === "fees" ? money(n) : String(Math.round(n));
+                  const short = (n: number) =>
+                    metric === "fees"
+                      ? n >= 1000
+                        ? `$${(n / 1000).toFixed(1)}k`
+                        : `$${Math.round(n)}`
+                      : String(Math.round(n));
+                  const change = (now: number, before: number) =>
+                    before ? Math.round(((now - before) / before) * 100) : null;
+                  const Change = ({ c }: { c: number | null }) =>
+                    c === null ? (
+                      <span className="text-gray-300">—</span>
+                    ) : (
+                      <span
+                        className={`font-semibold ${c >= 0 ? "text-emerald-600" : "text-red-600"}`}
+                      >
+                        {c >= 0 ? "▲" : "▼"} {Math.abs(c)}%
+                      </span>
+                    );
+
+                  const list = [
+                    ...new Set([...prod, ...prodPrev].map((p) => p.csr)),
+                  ]
+                    .map((n) => {
+                      const cur = val(prod.find((p) => p.csr === n));
+                      const prev = val(prodPrev.find((p) => p.csr === n));
+                      return { n, cur, prev, proj: cur * f };
+                    })
+                    .filter((r) => r.cur || r.prev)
+                    .sort((a, b) => b.cur - a.cur);
+                  const team = list.reduce(
+                    (s, r) => ({
+                      cur: s.cur + r.cur,
+                      prev: s.prev + r.prev,
+                      proj: s.proj + r.proj,
+                    }),
+                    { cur: 0, prev: 0, proj: 0 },
+                  );
+                  const top =
+                    Math.max(
+                      1,
+                      ...list.flatMap((r) => [
+                        showProj ? r.proj : r.cur,
+                        r.prev,
+                      ]),
+                    ) * 1.18;
+                  const h = (n: number) => `${(n / top) * 100}%`;
+                  const totalFees = prod.reduce((s, p) => s + p.fees, 0);
+
+                  return (
+                    <>
+                      {/* Team totals */}
+                      <div className="flex flex-wrap items-end justify-between gap-4 mb-5 pb-4 border-b border-gray-100">
+                        <div className="flex flex-wrap gap-6">
+                          <div>
+                            <p className="text-[11px] text-gray-400">
+                              {shortDate(from)} – {shortDate(curEnd)}
+                            </p>
+                            <p className="text-lg font-bold text-gray-900">
+                              {show(team.cur)}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-[11px] text-gray-400">
+                              {shortDate(cmp.from)} – {shortDate(cmp.to)}
+                            </p>
+                            <p className="text-lg font-bold text-gray-400">
+                              {show(team.prev)}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-[11px] text-gray-400">Change</p>
+                            <p className="text-lg">
+                              <Change c={change(team.cur, team.prev)} />
+                            </p>
+                          </div>
+                          {showProj && (
+                            <div>
+                              <p className="text-[11px] text-gray-400">
+                                Expected by month end
+                              </p>
+                              <p className="text-lg font-bold text-emerald-700">
+                                ~{show(team.proj)}
+                              </p>
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex gap-1 p-1 bg-gray-100 rounded-lg">
+                          {(
+                            [
+                              ["fees", "Agency fees"],
+                              ["policies", "New + rewrites"],
+                            ] as const
+                          ).map(([k, l]) => (
+                            <button
+                              key={k}
+                              onClick={() => setMetric(k)}
+                              className={`px-3 py-1 text-xs font-semibold rounded-md ${
+                                metric === k
+                                  ? "bg-white text-gray-900 shadow-sm"
+                                  : "text-gray-500"
+                              }`}
+                            >
+                              {l}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Vertical bars: last month (gray) vs this period (green) */}
+                      <div className="flex gap-3 overflow-x-auto pb-1">
+                        {list.map((r) => {
+                          const shared = /admin account|not recorded/i.test(
+                            r.n,
+                          );
+                          const label = shared ? r.n : r.n.split(" ")[0];
+                          return (
+                            <div
+                              key={r.n}
+                              className="flex-1 min-w-[90px] flex flex-col items-center"
+                            >
+                              <div className="h-56 w-full flex items-end justify-center gap-2 border-b border-gray-200">
+                                {/* Last month, same days */}
+                                <div className="w-7 h-full flex flex-col items-center justify-end">
+                                  <span className="text-[10px] text-gray-400 mb-1">
+                                    {short(r.prev)}
+                                  </span>
+                                  <div
+                                    className="w-full bg-gray-300 rounded-t"
+                                    style={{ height: h(r.prev) }}
+                                  />
+                                </div>
+                                {/* This period (+ expected by month end) */}
+                                <div className="w-7 h-full flex flex-col items-center justify-end">
+                                  <span className="text-[10px] font-bold text-gray-800 mb-1">
+                                    {short(showProj ? r.proj : r.cur)}
+                                  </span>
+                                  {showProj && r.proj > r.cur && (
+                                    <div
+                                      className="w-full bg-emerald-200 rounded-t"
+                                      style={{ height: h(r.proj - r.cur) }}
+                                    />
+                                  )}
+                                  <div
+                                    className={`w-full ${shared ? "bg-gray-400" : "bg-emerald-600"} ${
+                                      showProj && r.proj > r.cur
+                                        ? ""
+                                        : "rounded-t"
+                                    }`}
+                                    style={{ height: h(r.cur) }}
+                                  />
+                                </div>
+                              </div>
+                              <p
+                                className={`mt-2 text-xs font-semibold truncate max-w-full ${
+                                  shared ? "text-gray-400" : "text-gray-800"
+                                }`}
+                                title={r.n}
+                              >
+                                {label}
+                              </p>
+                              <p className="text-[11px]">
+                                <Change c={change(r.cur, r.prev)} />
+                              </p>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex flex-wrap gap-4 mt-3 mb-5 text-[11px] text-gray-500">
+                        <span className="flex items-center gap-1.5">
+                          <span className="w-3 h-3 rounded-sm bg-gray-300 inline-block" />
+                          {shortDate(cmp.from)} – {shortDate(cmp.to)}
+                        </span>
+                        <span className="flex items-center gap-1.5">
+                          <span className="w-3 h-3 rounded-sm bg-emerald-600 inline-block" />
+                          {shortDate(from)} – {shortDate(curEnd)}
+                        </span>
+                        {showProj && (
+                          <span className="flex items-center gap-1.5">
+                            <span className="w-3 h-3 rounded-sm bg-emerald-200 inline-block" />{" "}
+                            Expected by month end
+                          </span>
+                        )}
+                        <span className="text-gray-400">
+                          % compares the same days of each month
+                        </span>
+                      </div>
+
+                      {/* Detail table for the chosen range */}
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm">
+                          <thead>
+                            <tr className="text-[11px] text-gray-400 text-right">
+                              <th className="text-left font-medium pb-2">
+                                Agent
+                              </th>
+                              <th className="font-medium pb-2">New</th>
+                              <th className="font-medium pb-2">Rewrites</th>
+                              <th className="font-medium pb-2">Renewals</th>
+                              <th className="font-medium pb-2">Payments</th>
+                              <th className="font-medium pb-2">Endorse.</th>
+                              <th className="font-medium pb-2">Premium</th>
+                              <th className="font-medium pb-2 pl-4">
+                                Agency fees
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-50">
+                            {prod.map((p) => {
+                              const share = totalFees
+                                ? (p.fees / totalFees) * 100
+                                : 0;
+                              const shared = /admin account|not recorded/i.test(
+                                p.csr,
+                              );
+                              return (
+                                <tr
+                                  key={p.csr}
+                                  className={`text-right ${shared ? "text-gray-400" : "text-gray-700"}`}
+                                >
+                                  <td className="text-left py-2">
+                                    <p
+                                      className={`font-semibold ${shared ? "text-gray-400" : "text-gray-900"}`}
+                                    >
+                                      {p.csr}
+                                    </p>
+                                    <p className="text-[11px] text-gray-400">
+                                      {p.receipts} receipts
+                                      {p.offices.length
+                                        ? ` · ${p.offices.join(", ")}`
+                                        : ""}
+                                    </p>
+                                  </td>
+                                  <td className="py-2 font-bold text-gray-900">
+                                    {p.newPol}
+                                  </td>
+                                  <td className="py-2">{p.rewrites}</td>
+                                  <td className="py-2">{p.renewals}</td>
+                                  <td className="py-2">{p.payments}</td>
+                                  <td className="py-2">{p.endorsements}</td>
+                                  <td className="py-2">{money(p.premium)}</td>
+                                  <td className="py-2 pl-4 w-48">
+                                    <p className="font-bold text-emerald-700">
+                                      {money(p.fees)}
+                                    </p>
+                                    <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden mt-1">
+                                      <div
+                                        className="h-full bg-emerald-500"
+                                        style={{ width: `${share}%` }}
+                                      />
+                                    </div>
+                                    <p className="text-[10px] text-gray-400 mt-0.5">
+                                      {share.toFixed(0)}% of fees
+                                    </p>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                        {prod.some((p) => /admin account/i.test(p.csr)) && (
+                          <p className="text-[11px] text-gray-400 mt-2">
+                            &quot;Admin Account&quot; receipts can&apos;t be
+                            credited to anyone. Ask agents to use their own
+                            Matrix login.
+                          </p>
+                        )}
+                      </div>
+                    </>
+                  );
+                })()
+              )}
             </div>
 
             {/* Legend */}
