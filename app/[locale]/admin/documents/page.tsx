@@ -252,6 +252,7 @@ export default function DocumentsPage() {
   const [confirmComplete, setConfirmComplete] = useState<RequestRow | null>(
     null,
   );
+  const [skipReview, setSkipReview] = useState(false);
   const [search, setSearch] = useState("");
   const [listLoading, setListLoading] = useState(false);
   const [copiedRowId, setCopiedRowId] = useState<string | null>(null);
@@ -695,19 +696,26 @@ export default function DocumentsPage() {
   };
 
   // Agent took care of it -> Completed (reminders stop). Undo puts it back.
-  const markCompleted = async (row: RequestRow, undo = false) => {
+  // The row leaves the list right away; the server saves in the background.
+  const markCompleted = async (
+    row: RequestRow,
+    undo = false,
+    noReviewText = false,
+  ) => {
     setCompletingId(row.id);
+    setRows((prev) => prev.filter((r) => r.id !== row.id));
     try {
       const res = await fetch(`/api/document-requests/${row.id}/complete`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ by: agentName, undo }),
+        body: JSON.stringify({ by: agentName, undo, skipReview: noReviewText }),
       });
-      if (!res.ok) return alert("Couldn't update. Try again.");
-      setRows((prev) => prev.filter((r) => r.id !== row.id));
-      fetchList(true);
+      if (!res.ok) throw new Error("save failed");
+    } catch {
+      alert(`Couldn't update ${row.customerName}. Please try again.`);
     } finally {
       setCompletingId(null);
+      fetchList(true); // brings the row back if it didn't save, and updates the counts
     }
   };
 
@@ -1347,7 +1355,10 @@ export default function DocumentsPage() {
                               </button>
                             ) : (
                               <button
-                                onClick={() => setConfirmComplete(r)}
+                                onClick={() => {
+                                  setSkipReview(false);
+                                  setConfirmComplete(r);
+                                }}
                                 disabled={completingId === r.id || up === 0}
                                 title={
                                   up === 0
@@ -1473,9 +1484,20 @@ export default function DocumentsPage() {
               Please make sure everything on the policy is good and nothing else
               is missing.
             </p>
-            <p className="text-sm text-gray-500 mb-6">
+            <p
+              className={`text-sm mb-4 ${skipReview ? "text-gray-400 line-through" : "text-gray-500"}`}
+            >
               The customer will get a text asking them to leave a Google review.
             </p>
+            <label className="flex items-center gap-2 text-sm text-gray-600 mb-6 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={skipReview}
+                onChange={(e) => setSkipReview(e.target.checked)}
+                className="w-4 h-4 rounded border-gray-300 text-blue-700 focus:ring-blue-500"
+              />
+              Don&apos;t send it, I already asked them for a review
+            </label>
 
             <div className="flex gap-3">
               <button
@@ -1488,9 +1510,9 @@ export default function DocumentsPage() {
                 onClick={() => {
                   const row = confirmComplete;
                   setConfirmComplete(null);
-                  markCompleted(row);
+                  markCompleted(row, false, skipReview);
                 }}
-                className="flex-1 px-6 py-3 bg-gradient-to-r from-red-700 to-blue-800 text-white rounded-lg font-medium hover:opacity-90 transition flex items-center justify-center gap-2"
+                className="flex-1 px-4 py-3 whitespace-nowrap bg-gradient-to-r from-red-700 to-blue-800 text-white rounded-lg font-medium hover:opacity-90 transition flex items-center justify-center gap-2"
               >
                 <Check className="w-5 h-5" /> Mark completed
               </button>

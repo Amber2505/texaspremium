@@ -4,7 +4,7 @@
 import { after, NextRequest, NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { requestsCollection } from "@/lib/documentRequests";
-import { maybeSendReview } from "@/lib/reviewRequests";
+import { maybeSendReview, recordManualReview } from "@/lib/reviewRequests";
 
 export const runtime = "nodejs";
 
@@ -40,6 +40,11 @@ export async function POST(
         try {
           const doc = await col.findOne({ _id: new ObjectId(id) });
           if (!doc) return;
+          if (body.skipReview) {
+            await recordManualReview({ requestId: id, phone: doc.customerPhone, by });
+            console.log(`Review text for ${id}: skipped by agent (asked manually)`);
+            return;
+          }
           const r = await maybeSendReview({
             requestId: id,
             phone: doc.customerPhone,

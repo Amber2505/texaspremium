@@ -121,3 +121,19 @@ export async function maybeSendReview(opts: {
     return { sent: false, reason: "text failed" };
   }
 }
+
+// Agent already asked for a review themselves: send nothing, but record it
+// so the 60-day gap still applies and this request never sends later.
+export async function recordManualReview(opts: { requestId: string; phone: string; by: string | null }) {
+  const phone = String(opts.phone || "").replace(/\D/g, "").slice(-10);
+  if (phone.length !== 10) return;
+  const { log } = await collections();
+  await log.updateOne(
+    { phone, linkId: null },
+    {
+      $set: { sentAt: new Date(), manual: true, requestId: opts.requestId, by: opts.by },
+      $setOnInsert: { token: `manual-${crypto.randomBytes(6).toString("base64url")}`, clicks: 0, clickedAt: null },
+    },
+    { upsert: true },
+  );
+}
