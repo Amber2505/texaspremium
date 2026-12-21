@@ -3,6 +3,16 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, Loader2, RefreshCw } from "lucide-react";
+import {
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  Tooltip,
+  ResponsiveContainer,
+  CartesianGrid,
+  Cell,
+} from "recharts";
 import AdminShell from "../_components/AdminShell";
 import CodeGate from "../_components/CodeGate";
 
@@ -522,14 +532,12 @@ export default function AgentActivityPage() {
                     !p ? 0 : metric === "fees" ? p.fees : p.newPol + p.rewrites;
                   const show = (n: number) =>
                     metric === "fees" ? money(n) : String(Math.round(n));
-                  const short = (n: number) =>
-                    metric === "fees"
-                      ? n >= 1000
-                        ? `$${(n / 1000).toFixed(1)}k`
-                        : `$${Math.round(n)}`
-                      : String(Math.round(n));
+                  // A tiny last month (new agent, or receipts not credited) makes % meaningless
+                  const minBase = metric === "fees" ? 200 : 2;
                   const change = (now: number, before: number) =>
-                    before ? Math.round(((now - before) / before) * 100) : null;
+                    before >= minBase
+                      ? Math.round(((now - before) / before) * 100)
+                      : null;
                   const Change = ({ c }: { c: number | null }) =>
                     c === null ? (
                       <span className="text-gray-300">—</span>
@@ -559,15 +567,47 @@ export default function AgentActivityPage() {
                     }),
                     { cur: 0, prev: 0, proj: 0 },
                   );
-                  const top =
-                    Math.max(
-                      1,
-                      ...list.flatMap((r) => [
-                        showProj ? r.proj : r.cur,
-                        r.prev,
-                      ]),
-                    ) * 1.18;
-                  const h = (n: number) => `${(n / top) * 100}%`;
+                  const prevLabel = `${shortDate(cmp.from)} – ${shortDate(cmp.to)}`;
+                  const curLabel = `${shortDate(from)} – ${shortDate(curEnd)}`;
+                  const chartData = list.map((r) => {
+                    const shared = /admin account|not recorded/i.test(r.n);
+                    return {
+                      name: shared ? r.n : r.n.split(" ")[0],
+                      full: r.n,
+                      prev: Math.round(r.prev),
+                      cur: Math.round(r.cur),
+                      chg: change(r.cur, r.prev),
+                      shared,
+                    };
+                  });
+                  const Tip = ({
+                    active,
+                    payload,
+                  }: {
+                    active?: boolean;
+                    payload?: { payload: (typeof chartData)[number] }[];
+                  }) => {
+                    if (!active || !payload?.length) return null;
+                    const d = payload[0].payload;
+                    return (
+                      <div className="bg-white border border-gray-200 rounded-lg p-3 shadow-sm text-xs">
+                        <p className="font-semibold text-gray-900 mb-1">
+                          {d.full}
+                        </p>
+                        <p className="text-gray-500">
+                          {prevLabel}:{" "}
+                          <span className="font-medium">{show(d.prev)}</span>
+                        </p>
+                        <p className="text-green-600">
+                          {curLabel}:{" "}
+                          <span className="font-medium">{show(d.cur)}</span>
+                        </p>
+                        <p className="border-t border-gray-100 mt-1 pt-1">
+                          <Change c={d.chg} />
+                        </p>
+                      </div>
+                    );
+                  };
                   const totalFees = prod.reduce((s, p) => s + p.fees, 0);
 
                   return (
@@ -608,7 +648,7 @@ export default function AgentActivityPage() {
                             </div>
                           )}
                         </div>
-                        <div className="flex gap-1 p-1 bg-gray-100 rounded-lg">
+                        <div className="flex gap-1 border border-gray-200 rounded-lg overflow-hidden text-xs">
                           {(
                             [
                               ["fees", "Agency fees"],
@@ -618,10 +658,10 @@ export default function AgentActivityPage() {
                             <button
                               key={k}
                               onClick={() => setMetric(k)}
-                              className={`px-3 py-1 text-xs font-semibold rounded-md ${
+                              className={`px-3 py-1.5 transition ${
                                 metric === k
-                                  ? "bg-white text-gray-900 shadow-sm"
-                                  : "text-gray-500"
+                                  ? "bg-gray-900 text-white"
+                                  : "text-gray-600 hover:bg-gray-50"
                               }`}
                             >
                               {l}
@@ -630,83 +670,82 @@ export default function AgentActivityPage() {
                         </div>
                       </div>
 
-                      {/* Vertical bars: last month (gray) vs this period (green) */}
-                      <div className="flex gap-3 overflow-x-auto pb-1">
-                        {list.map((r) => {
-                          const shared = /admin account|not recorded/i.test(
-                            r.n,
-                          );
-                          const label = shared ? r.n : r.n.split(" ")[0];
-                          return (
-                            <div
-                              key={r.n}
-                              className="flex-1 min-w-[90px] flex flex-col items-center"
-                            >
-                              <div className="h-56 w-full flex items-end justify-center gap-2 border-b border-gray-200">
-                                {/* Last month, same days */}
-                                <div className="w-7 h-full flex flex-col items-center justify-end">
-                                  <span className="text-[10px] text-gray-400 mb-1">
-                                    {short(r.prev)}
-                                  </span>
-                                  <div
-                                    className="w-full bg-gray-300 rounded-t"
-                                    style={{ height: h(r.prev) }}
-                                  />
-                                </div>
-                                {/* This period (+ expected by month end) */}
-                                <div className="w-7 h-full flex flex-col items-center justify-end">
-                                  <span className="text-[10px] font-bold text-gray-800 mb-1">
-                                    {short(showProj ? r.proj : r.cur)}
-                                  </span>
-                                  {showProj && r.proj > r.cur && (
-                                    <div
-                                      className="w-full bg-emerald-200 rounded-t"
-                                      style={{ height: h(r.proj - r.cur) }}
-                                    />
-                                  )}
-                                  <div
-                                    className={`w-full ${shared ? "bg-gray-400" : "bg-emerald-600"} ${
-                                      showProj && r.proj > r.cur
-                                        ? ""
-                                        : "rounded-t"
-                                    }`}
-                                    style={{ height: h(r.cur) }}
-                                  />
-                                </div>
-                              </div>
-                              <p
-                                className={`mt-2 text-xs font-semibold truncate max-w-full ${
-                                  shared ? "text-gray-400" : "text-gray-800"
-                                }`}
-                                title={r.n}
-                              >
-                                {label}
-                              </p>
-                              <p className="text-[11px]">
-                                <Change c={change(r.cur, r.prev)} />
-                              </p>
-                            </div>
-                          );
-                        })}
-                      </div>
+                      {/* Same days: last month (gray) vs this period (green) */}
+                      <ResponsiveContainer width="100%" height={240}>
+                        <BarChart
+                          data={chartData}
+                          margin={{ top: 4, right: 0, left: 0, bottom: 0 }}
+                          barCategoryGap="25%"
+                          barGap={4}
+                        >
+                          <CartesianGrid
+                            strokeDasharray="3 3"
+                            stroke="#f3f4f6"
+                            vertical={false}
+                          />
+                          <XAxis
+                            dataKey="name"
+                            tick={{ fontSize: 11, fill: "#9ca3af" }}
+                            axisLine={false}
+                            tickLine={false}
+                          />
+                          <YAxis
+                            tick={{ fontSize: 11, fill: "#9ca3af" }}
+                            axisLine={false}
+                            tickLine={false}
+                            width={40}
+                            allowDecimals={false}
+                            tickFormatter={(v: number) =>
+                              metric === "fees"
+                                ? v >= 1000
+                                  ? `$${Math.round(v / 1000)}k`
+                                  : `$${v}`
+                                : String(v)
+                            }
+                          />
+                          <Tooltip
+                            content={<Tip />}
+                            cursor={{ fill: "#f9fafb" }}
+                          />
+                          <Bar
+                            dataKey="prev"
+                            fill="#d1d5db"
+                            radius={[4, 4, 0, 0]}
+                            maxBarSize={36}
+                          />
+                          <Bar
+                            dataKey="cur"
+                            radius={[4, 4, 0, 0]}
+                            maxBarSize={36}
+                          >
+                            {chartData.map((d) => (
+                              <Cell
+                                key={d.full}
+                                fill={d.shared ? "#9ca3af" : "#16a34a"}
+                              />
+                            ))}
+                          </Bar>
+                        </BarChart>
+                      </ResponsiveContainer>
 
-                      <div className="flex flex-wrap gap-4 mt-3 mb-5 text-[11px] text-gray-500">
+                      <div className="flex flex-wrap gap-4 mt-2 mb-5 text-[11px] text-gray-500">
                         <span className="flex items-center gap-1.5">
-                          <span className="w-3 h-3 rounded-sm bg-gray-300 inline-block" />
-                          {shortDate(cmp.from)} – {shortDate(cmp.to)}
+                          <span
+                            className="w-3 h-3 rounded-sm inline-block"
+                            style={{ background: "#d1d5db" }}
+                          />
+                          {prevLabel}
                         </span>
                         <span className="flex items-center gap-1.5">
-                          <span className="w-3 h-3 rounded-sm bg-emerald-600 inline-block" />
-                          {shortDate(from)} – {shortDate(curEnd)}
+                          <span
+                            className="w-3 h-3 rounded-sm inline-block"
+                            style={{ background: "#16a34a" }}
+                          />
+                          {curLabel}
                         </span>
-                        {showProj && (
-                          <span className="flex items-center gap-1.5">
-                            <span className="w-3 h-3 rounded-sm bg-emerald-200 inline-block" />{" "}
-                            Expected by month end
-                          </span>
-                        )}
                         <span className="text-gray-400">
-                          % compares the same days of each month
+                          Hover a bar for details · % compares the same days of
+                          each month
                         </span>
                       </div>
 
@@ -763,19 +802,34 @@ export default function AgentActivityPage() {
                                   <td className="py-2">{p.payments}</td>
                                   <td className="py-2">{p.endorsements}</td>
                                   <td className="py-2">{money(p.premium)}</td>
-                                  <td className="py-2 pl-4 w-48">
-                                    <p className="font-bold text-emerald-700">
+                                  <td className="py-2 pl-4">
+                                    <p className="font-bold text-gray-900">
                                       {money(p.fees)}
                                     </p>
-                                    <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden mt-1">
-                                      <div
-                                        className="h-full bg-emerald-500"
-                                        style={{ width: `${share}%` }}
-                                      />
-                                    </div>
-                                    <p className="text-[10px] text-gray-400 mt-0.5">
+                                    <p className="text-[11px] text-gray-400">
                                       {share.toFixed(0)}% of fees
+                                      {showProj
+                                        ? ` · ~${money(p.fees * f)} by month end`
+                                        : ""}
                                     </p>
+                                    {(() => {
+                                      const before =
+                                        prodPrev.find((x) => x.csr === p.csr)
+                                          ?.fees || 0;
+                                      return before >= 200 ? (
+                                        <p className="text-[11px]">
+                                          <Change
+                                            c={Math.round(
+                                              ((p.fees - before) / before) *
+                                                100,
+                                            )}
+                                          />{" "}
+                                          <span className="text-gray-400">
+                                            vs {prevLabel}
+                                          </span>
+                                        </p>
+                                      ) : null;
+                                    })()}
                                   </td>
                                 </tr>
                               );
