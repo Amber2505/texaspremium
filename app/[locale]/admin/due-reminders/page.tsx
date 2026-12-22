@@ -135,6 +135,24 @@ export default function DueRemindersPage() {
   const [codes, setCodes] = useState<Record<string, string>>({});
   const [bobView, setBobView] = useState<{ upload: string } | null>(null);
 
+  // Keep the Book of Business view open across a refresh (?bob=1&upload=… in the address)
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search);
+    if (q.get("bob")) setBobView({ upload: q.get("upload") || "" });
+  }, []);
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (bobView) {
+      url.searchParams.set("bob", "1");
+      if (bobView.upload) url.searchParams.set("upload", bobView.upload);
+      else url.searchParams.delete("upload");
+    } else {
+      url.searchParams.delete("bob");
+      url.searchParams.delete("upload");
+    }
+    window.history.replaceState(null, "", url.toString());
+  }, [bobView]);
+
   useEffect(() => {
     const saved = localStorage.getItem("admin_session");
     if (!saved) {
@@ -620,6 +638,12 @@ export default function DueRemindersPage() {
                       </span>
                     </button>
                   ))}
+                  <button
+                    onClick={() => setBobView({ upload: "" })}
+                    className="flex-1 py-2 text-xs sm:text-sm font-semibold rounded-md transition text-blue-700 hover:text-blue-900"
+                  >
+                    Book of Business
+                  </button>
                 </div>
 
                 {(counts.review || 0) + (counts.pending || 0) > 0 && (
