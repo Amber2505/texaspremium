@@ -3686,6 +3686,114 @@ def run_amupdate(ctx, page, task):
         return done(False, f"{type(e).__name__}: {e}")
 
 
+AM_CUST_JS = r"""() => {
+  const vis = (e) => e && e.offsetParent !== null;
+  const pick = (sel) => [...document.querySelectorAll(sel)].find(vis) || null;
+  const save = document.querySelector("#submitButtonCustomerForm01");
+  if (!save) return { ok: false };
+  document.querySelectorAll("[data-tpcu]").forEach((e) => e.removeAttribute("data-tpcu"));
+  const type = document.querySelector("select[name=customerTypesId]");
+  const out = { ok: true, id: (document.querySelector("#customerId") || {}).value || "",
+                type: type ? (type.value.split("|")[1] || "") : "" };
+  const mark = (k, e) => { if (e) { e.setAttribute("data-tpcu", k); out[k] = (e.value || "").trim(); } };
+  mark("business", pick("tr.commercial input[name=businessname]"));
+  mark("dba", pick("tr.commercial input[name=name]"));   // personal lines' Name has the same id
+  mark("email", pick("#input_email"));
+  mark("email2", pick("#input_email2"));                // personal lines only
+  save.setAttribute("data-tpcu", "save");
+  return out;
+}"""
+
+
+def run_amcustomer(ctx, page, task):
+    """task: {"id", "custId", "customer", "set": {"dba", "emails"} | old values, "undo"}.
+    Opens customerEdit.php, fills ONLY empty boxes: Commercial DBA (never left blank), Email with
+    the newest SignWell email, Email 2 (personal lines) with an older different one. Saves and
+    checks the page shows them. Put back (undo) types the old values back exactly."""
+    cust = str(task.get("custId") or "").strip()
+    want, undo = task.get("set") or {}, bool(task.get("undo"))
+    labels = {"dba": "DBA", "email": "Email", "email2": "Email 2"}
+
+    def done(ok, error="", before=None, after=None):
+        try:
+            api("/reminders/bob/customer/done", {"id": task["id"], "ok": ok, "error": error[:300],
+                                                 "before": before or {}, "after": after or {}})
+        except Exception as e:
+            log(f"[am-customer] couldn't report back: {e}")
+        log(f"[am-customer] {task.get('customer')} ({cust}): {'done' if ok else 'failed'} {error}")
+
+    try:
+        if not cust.isdigit():
+            return done(False, "No AgencyMatrix customer ID")
+        page, err = _am_open(ctx, page, task, f"{task.get('customer') or 'the customer'}'s profile")
+        if err:
+            return done(False, err)
+        url = f"{AM_HOME}customerEdit.php?id={cust}"
+
+        def read(pg):
+            for _ in range(12):
+                fr, form = _am_find_frame(pg, AM_CUST_JS)
+                if fr:
+                    return fr, form
+                live.tick(pg)
+                pg.wait_for_timeout(700)
+            return None, None
+
+        def work(pg):
+            live.say(f"Opening {task.get('customer') or 'the customer'}'s profile in AgencyMatrix", pg)
+            pg.goto(url, wait_until="domcontentloaded", timeout=45000)
+            settle(pg, 3000)
+            fr, form = read(pg)
+            if not fr:
+                return {"ok": False, "error": "The customer's Edit page didn't open"}
+            if form.get("id") and form["id"] != cust:  # safety: the right customer
+                return {"ok": False, "error": f"The Edit page is for customer {form['id']}, not {cust}"}
+            commercial = (form.get("type") or "").lower().startswith("commercial")
+            before = {k: form[k] for k in labels if form.get(k) is not None}
+            plan = {}
+            if undo:
+                plan = {k: v or "" for k, v in want.items() if k in before and before[k] != (v or "")}
+            else:
+                if commercial and "dba" in before and not before["dba"]:
+                    plan["dba"] = want.get("dba") or form.get("business") or task.get("customer") or ""
+                emails = [e for e in (want.get("emails") or []) if e]
+                cur = (before.get("email") or "").lower()
+                if "email" in before and not cur and emails:
+                    plan["email"], cur = emails[0], emails[0].lower()
+                if not commercial and "email2" in before and not before["email2"]:
+                    other = next((e for e in emails if e.lower() != cur), None)
+                    if other:
+                        plan["email2"] = other
+            plan = {k: v for k, v in plan.items() if v is not None and not (k == "dba" and not v and not undo)}
+            if not plan:
+                return {"ok": True, "before": before, "after": before, "note": "nothing empty to fill"}
+            for k, v in plan.items():
+                live.say(f"Typing {labels[k]}: {v or '(blank)'}", pg)
+                loc = fr.locator(f"[data-tpcu={k}]").first
+                human_type(loc, v)
+                loc.press("Tab")  # Matrix checks the email when it changes
+                time.sleep(random.uniform(0.8, 1.5))
+            live.say("Saving the customer in AgencyMatrix", pg)
+            time.sleep(random.uniform(0.5, 1.2))
+            human_click(fr.locator("[data-tpcu=save]").first)
+            settle(pg, 5000)
+            pg.goto(url, wait_until="domcontentloaded", timeout=45000)
+            settle(pg, 3000)
+            _, form2 = read(pg)
+            after = {k: (form2 or {}).get(k) or "" for k in before}
+            missing = [labels[k] for k, v in plan.items() if (after.get(k) or "").lower() != (v or "").lower()]
+            if missing:
+                return {"ok": False, "error": f"Saved, but {', '.join(missing)} didn't stick", "before": before}
+            return {"ok": True, "before": before, "after": after}
+
+        out = _am_guarded(ctx, page, task, f"{task.get('customer')}'s profile", work)
+        return done(bool(out.get("ok")), out.get("error", out.get("note", "")), out.get("before"), out.get("after"))
+    except (Stopped, SiteDown) as e:
+        return done(False, f"{type(e).__name__}: {e}")
+    except Exception as e:
+        return done(False, f"{type(e).__name__}: {e}")
+
+
 def run_policy(ctx, page, task):
     url = task["url"]
     host = (urlparse(url).hostname or "").lower()
@@ -3878,6 +3986,11 @@ def main():
                         task.setdefault("names", ["AgencyMatrix"])
                         live.start(task, f"Updating policy {task.get('policy')} in AgencyMatrix")
                         run_amupdate(ctx, page, task)
+                    elif kind == "amcustomer":
+                        busy = True
+                        task.setdefault("names", ["AgencyMatrix"])
+                        live.start(task, f"Fixing {task.get('customer')}'s profile in AgencyMatrix")
+                        run_amcustomer(ctx, page, task)
                     elif kind == "txreport":
                         busy = True
                         task.setdefault("names", ["AgencyMatrix"])

@@ -53,6 +53,17 @@ export async function GET(req: NextRequest) {
       status: r.status,
     });
   }
+  // Book of Business clean-up: one upload (the newest unless ?upload=)
+  if (req.nextUrl.searchParams.get("bob")) {
+    const upload = req.nextUrl.searchParams.get("upload") || "";
+    const r = await fetch(
+      `${ASTRAL}/reminders/bob?upload=${encodeURIComponent(upload)}`,
+      { headers: { "X-Office-Key": KEY }, cache: "no-store" },
+    );
+    return NextResponse.json(await r.json().catch(() => ({})), {
+      status: r.status,
+    });
+  }
   const date = req.nextUrl.searchParams.get("date") || "";
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     return NextResponse.json({ error: "Bad date" }, { status: 400 });
@@ -73,9 +84,37 @@ export async function POST(req: NextRequest) {
       { error: "OFFICE_CAPTURE_KEY not set" },
       { status: 500 },
     );
-  const { id, action, by, host, code, act, control, date, undo, computer, text, site, note, near } = await req
+  const { id, action, by, host, code, act, control, date, undo, computer, text, site, note, near, rows, file, upload, what } = await req
     .json()
     .catch(() => ({}));
+
+  // Book of Business: upload the report, Apply all, Fix profile / Put back on a customer
+  if (action === "bob_upload" || action === "bob_apply" || action === "bob_customer") {
+    let path = "";
+    let payload: Record<string, unknown> = {};
+    if (action === "bob_upload") {
+      if (!Array.isArray(rows) || !rows.length)
+        return NextResponse.json({ error: "No rows in that file" }, { status: 400 });
+      path = "/reminders/bob/upload";
+      payload = { by: String(by || ""), file: String(file || ""), rows: rows.slice(0, 8000) };
+    } else if (action === "bob_apply") {
+      if (!upload || !["dates", "profiles", "all"].includes(what))
+        return NextResponse.json({ error: "Bad request" }, { status: 400 });
+      path = "/reminders/bob/apply";
+      payload = { upload: String(upload), what, by: String(by || "") };
+    } else {
+      if (!id) return NextResponse.json({ error: "Bad request" }, { status: 400 });
+      path = "/reminders/bob/customer";
+      payload = { id: String(id), by: String(by || ""), undo: !!undo };
+    }
+    const res = await fetch(`${ASTRAL}${path}`, {
+      method: "POST",
+      headers: { "X-Office-Key": KEY, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return NextResponse.json(data, { status: res.status });
+  }
 
   // Update Matrix (or Put back) on a card: you approved it, the cloud browser does it
   if (action === "am_update") {
