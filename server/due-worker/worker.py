@@ -2658,6 +2658,11 @@ def _after_open(ctx, pg, policy):
     return pg
 
 
+# Per site, the page this screen reached right after signing in. The next policy on the same
+# site opens that page (still signed in) instead of the sign-in page, so it doesn't log in again.
+_SESSION_HOME = {}
+
+
 def run_agent(ctx, page, task, recipe_key="agent"):
     policy, names = task["policy"], task.get("names") or []
     carrier = names[0] if names else "this carrier"
@@ -2692,15 +2697,23 @@ def run_agent(ctx, page, task, recipe_key="agent"):
         err = None
         live.say(f"AI continues from your page for policy {policy}", page)
     else:
-        live.say(f"Opening {site} for policy {policy}", page)
-        open_site(page, start)
+        again = _SESSION_HOME.get(site)
+        live.say(f"{'Back on' if again else 'Opening'} {site} for policy {policy}", page)
+        open_site(page, again or start)
         err, _ = sign_in_if_needed(page, host, carrier, home_host=host)
         check_down(page)
+        if again and (err or _on_login(page)):  # the session ran out: from the sign-in page, like before
+            _SESSION_HOME.pop(site, None)
+            open_site(page, start)
+            err, _ = sign_in_if_needed(page, host, carrier, home_host=host)
+            check_down(page)
     if err:
         log(f"[agent] {site}: {err}. The AI will look at the screen and try to sign in")
     pending_saved = None
     if not task.get("here"):
         home = page.url
+        if not err and not _on_login(page) and not _signed_out(page):
+            _SESSION_HOME[site] = home
         saved = None if err else _saved_steps(site, recipe_key)
         if err:  # the AI signs in first, then the saved way is still used
             pending_saved = _saved_steps(site, recipe_key)
@@ -3647,16 +3660,38 @@ def run_amupdate(ctx, page, task):
             changed = {}
             for k, v in want.items():
                 box = fields.get(k)
-                if not box or form.get(box) is None:
+                if not box:
+                    continue
+                # Look at the form again before every box: a new Eff Date makes AgencyMatrix redo the
+                # Exp Date box (new value, and the mark on it is gone), which made the click time out
+                for _ in range(6):
+                    f2, form2 = _am_find_frame(pg, AM_FORM_JS, key="save")
+                    if f2 and form2.get(box) is not None:
+                        ffr, form = f2, form2
+                        break
+                    live.tick(pg)
+                    pg.wait_for_timeout(700)
+                if form.get(box) is None:
                     continue
                 if (form.get(box) or "").lstrip("0") == v.lstrip("0"):
-                    continue  # already right
+                    continue  # already right (AgencyMatrix may have filled it in from the Eff Date)
                 live.say(f"Typing the new {'Payment Due Day' if k == 'due_day' else k.upper() + ' date'}: {v}", pg)
                 loc = ffr.locator(f"[data-tpam={box}]").first
                 human_type(loc, v)
                 loc.press("Tab")  # closes a date picker
-                time.sleep(random.uniform(0.3, 0.7))
+                pg.wait_for_timeout(1500)  # AgencyMatrix recalculates the other dates
                 changed[k] = v
+            if changed:
+                # Before Save: every box must hold what we want (AgencyMatrix may have changed one)
+                f2, form2 = _am_find_frame(pg, AM_FORM_JS, key="save")
+                if f2:
+                    ffr, form = f2, form2
+                wrong = [k for k, v in want.items() if fields.get(k) and form.get(fields[k]) is not None
+                         and (form.get(fields[k]) or "").lstrip("0") != v.lstrip("0")]
+                if wrong:
+                    pg.goto(cust_url, wait_until="domcontentloaded", timeout=45000)  # leave without saving
+                    return {"ok": False, "before": before,
+                            "error": f"AgencyMatrix changed {', '.join(wrong)} after typing, so nothing was saved"}
             if not changed:
                 pg.goto(cust_url, wait_until="domcontentloaded", timeout=45000)  # leave without saving
                 return {"ok": True, "before": before, "after": before, "note": "already matched"}
@@ -3676,7 +3711,8 @@ def run_amupdate(ctx, page, task):
             if missing:
                 return {"ok": False, "error": f"Saved, but the row doesn't show the new {', '.join(missing)} ({row[:120]})",
                         "before": before}
-            return {"ok": True, "before": before, "after": {**before, **changed}}
+            return {"ok": True, "before": before,
+                    "after": {"due_day": form.get("due") or "", "eff": form.get("eff") or "", "exp": form.get("exp") or ""}}
 
         out = _am_guarded(ctx, page, task, f"policy {policy}", work)
         return done(bool(out.get("ok")), out.get("error", out.get("note", "")), out.get("before"), out.get("after"))
@@ -3954,6 +3990,20 @@ def main():
         )
         ctx.add_init_script(HUMAN_JS)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        am_page = None
+
+        def am_tab():
+            """AgencyMatrix work happens in its own tab: the carrier site in the other tab stays
+            open and signed in, so the next policy on that site doesn't sign in again."""
+            nonlocal am_page
+            if am_page is None or am_page.is_closed():
+                am_page = ctx.new_page()
+            try:
+                am_page.bring_to_front()
+            except Exception:
+                pass
+            return am_page
+
         log(f"Cloud worker '{NAME}' started")
         threading.Thread(target=_watchdog, daemon=True).start()
         try:
@@ -3985,27 +4035,31 @@ def main():
                         busy = True
                         task.setdefault("names", ["AgencyMatrix"])
                         live.start(task, f"Updating policy {task.get('policy')} in AgencyMatrix")
-                        run_amupdate(ctx, page, task)
+                        run_amupdate(ctx, am_tab(), task)
                     elif kind == "amcustomer":
                         busy = True
                         task.setdefault("names", ["AgencyMatrix"])
                         live.start(task, f"Fixing {task.get('customer')}'s profile in AgencyMatrix")
-                        run_amcustomer(ctx, page, task)
+                        run_amcustomer(ctx, am_tab(), task)
                     elif kind == "txreport":
                         busy = True
                         task.setdefault("names", ["AgencyMatrix"])
                         live.start(task, f"Pulling Transaction Details for {task['date']} from AgencyMatrix")
-                        run_txreport(ctx, page, task)
+                        run_txreport(ctx, am_tab(), task)
                     elif kind == "report":
                         busy = True
                         # The live view shows it, with Take control / Stop and help if sign-in fails
                         task.setdefault("id", f"report-{task['runId']}")
                         task.setdefault("names", ["AgencyMatrix"])
                         live.start(task, "Pulling the due-date report from AgencyMatrix")
-                        run_report(ctx, page, task)
+                        run_report(ctx, am_tab(), task)
                     elif kind == "policy":
                         busy = True
                         live.start(task, "Starting a policy check")
+                        try:
+                            page.bring_to_front()
+                        except Exception:
+                            pass
                         try:
                             if task.get("mode") == "agent":
                                 result = run_agent(ctx, page, task)
@@ -4049,7 +4103,7 @@ def main():
                                 result = {"error": f"SITE_DOWN: {e2}"[:300], "text": ""}
                         # Close extra tabs a carrier site opened so the next check starts clean
                         for extra in ctx.pages[1:]:
-                            if extra is not page:
+                            if extra is not page and extra is not am_page:
                                 try:
                                     extra.close()
                                 except Exception:
