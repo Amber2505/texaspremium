@@ -800,7 +800,7 @@ const CARRIER_RULES: CarrierRule[] = [
   { name: "Hillco", bank: /HILLCO/i, co: /hillco/i },
   { name: "Wellington", bank: /WELLINGTON/i, co: /wellington/i },
   { name: "THREE", bank: /THREE INSURANCE/i, co: /three by/i, wait: 3 },
-  { name: "Southern General", bank: /SGA-Auto/i, co: /southern general/i },
+  { name: "Southern General", bank: /SGA[- ]?AUTO/i, co: /southern general/i },
   { name: "Trinity", bank: /\bTRINITY\b/i, co: /trinity/i },
   { name: "Propeller", bank: /PROPELLER SURETY/i, co: /propeller/i, wait: 3 },
   { name: "Sycamore", bank: /SYCAMORE SPECIALTY/i, co: /sycamore/i, wait: 3 },
