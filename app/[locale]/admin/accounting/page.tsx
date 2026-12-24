@@ -832,7 +832,11 @@ const CARRIER_RULES: CarrierRule[] = [
     co: /bluefire/i,
     byPolicy: true,
   },
-  { name: "AssuranceAmerica", bank: /\bIMIC\b/i, co: /assuranceamerica/i },
+  {
+    name: "AssuranceAmerica",
+    bank: /\bIMIC\b|ORIG CO NAME:\s*AAIC\b/i,
+    co: /assuranceamerica/i,
+  },
   {
     name: "Noble",
     bank: /NOBLE|NOBEL|OLD AMERICAN C\w*\s+ORIG ID:\w?883564050/i,
