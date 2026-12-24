@@ -300,10 +300,16 @@ export default function CreateQuoteProposal() {
     setLoading(true);
     try {
       const totals = calculateTotals();
+      // Only a paid-in-full price: the PDF shows pay in full, no month-to-month program
+      const payInFullOnly =
+        !formData.downPayment.trim() &&
+        !formData.monthlyPaymentEFT.trim() &&
+        !formData.monthlyPaymentRCC.trim() &&
+        !formData.monthlyPaymentDirectBill.trim();
       const res = await fetch("/api/generate-quote-pdf", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...formData, totals }),
+        body: JSON.stringify({ ...formData, totals, payInFullOnly }),
       });
       if (!res.ok) throw new Error("Failed");
 
@@ -312,7 +318,7 @@ export default function CreateQuoteProposal() {
       fetch("/api/quote-history", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...formData, totals, pdfUrl }),
+        body: JSON.stringify({ ...formData, totals, pdfUrl, payInFullOnly }),
       })
         .then((r) => r.json())
         .then((d) => {
