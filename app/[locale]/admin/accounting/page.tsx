@@ -755,20 +755,20 @@ type CarrierRule = {
   strict?: boolean; // only the bank pattern, never the name match (another account shares the name)
 };
 const CARRIER_RULES: CarrierRule[] = [
-  { name: "Trexis", bank: /TREXIS INSURANCE/i, co: /trexis/i, byName: true },
+  { name: "Trexis", bank: /TREXIS INS/i, co: /trexis/i, byName: true },
   { name: "United", bank: /UAIS TX/i, co: /united auto/i },
   {
     name: "Connect",
-    bank: /Connect MGA \(TX\)|Reliant General/i,
+    bank: /Connect MGA|Reliant Gener/i,
     co: /connect mga/i,
   },
   { name: "Apollo", bank: /Apollo Managing/i, co: /apollo/i },
   {
     name: "Excellent",
-    bank: /EXC?E?LL?ENT INSURAN/i,
+    bank: /EXC?E?LL?ENT INS/i,
     co: /excellent|ignition/i,
   },
-  { name: "Artesia", bank: /Artesia Underwri/i, co: /artesia/i },
+  { name: "Artesia", bank: /Artesia Under/i, co: /artesia/i },
   { name: "Quantum", bank: /Quantum Allian/i, co: /quantum/i },
   { name: "Alinsco", bank: /ALINSCO/i, co: /alinsco/i },
   { name: "Gainsco", bank: /GAINSCO/i, co: /gainsco/i },
@@ -783,18 +783,18 @@ const CARRIER_RULES: CarrierRule[] = [
   { name: "Falcon", bank: /FALCON INSUR CO\b/i, co: /falcon/i },
   {
     name: "Hallmark",
-    bank: /AMERICANHALLMARK|HCM INSURANCE/i,
+    bank: /AMERICANHALLM|HCM INSUR/i,
     co: /hallmark/i,
   },
   {
     name: "National General",
-    bank: /NATIONAL GENERAL/i,
+    bank: /NATIONAL GENER/i,
     co: /national general/i,
   },
   { name: "Commonwealth", bank: /COMMONWEAL/i, co: /commonwealth/i },
   {
     name: "Venture",
-    bank: /VENTURE GENERAL|OLD AMERICAN COU\s+ORIG ID:\w?750728676/i,
+    bank: /VENTURE GENERAL|OLD AMERICAN C\w*\s+ORIG ID:\w?750728676/i,
     co: /\bventure/i,
   },
   { name: "Hillco", bank: /HILLCO/i, co: /hillco/i },
@@ -802,8 +802,8 @@ const CARRIER_RULES: CarrierRule[] = [
   { name: "THREE", bank: /THREE INSURANCE/i, co: /three by/i, wait: 3 },
   { name: "Southern General", bank: /SGA[- ]?AUTO/i, co: /southern general/i },
   { name: "Trinity", bank: /\bTRINITY\b/i, co: /trinity/i },
-  { name: "Propeller", bank: /PROPELLER SURETY/i, co: /propeller/i, wait: 3 },
-  { name: "Sycamore", bank: /SYCAMORE SPECIALTY/i, co: /sycamore/i, wait: 3 },
+  { name: "Propeller", bank: /PROPELLER SUR/i, co: /propeller/i, wait: 3 },
+  { name: "Sycamore", bank: /SYCAMORE SPEC/i, co: /sycamore/i, wait: 3 },
   {
     name: "Mexico",
     bank: /MEX INSURANCE/i,
@@ -828,14 +828,14 @@ const CARRIER_RULES: CarrierRule[] = [
   { name: "Safeway", bank: /safeway/i, co: /safeway/i, wait: 3 },
   {
     name: "BlueFire",
-    bank: /Home State Count/i,
+    bank: /Home State Cou/i,
     co: /bluefire/i,
     byPolicy: true,
   },
   { name: "AssuranceAmerica", bank: /\bIMIC\b/i, co: /assuranceamerica/i },
   {
     name: "Noble",
-    bank: /NOBLE|NOBEL|OLD AMERICAN COU\s+ORIG ID:\w?883564050/i,
+    bank: /NOBLE|NOBEL|OLD AMERICAN C\w*\s+ORIG ID:\w?883564050/i,
     co: /nob(le|el)/i,
   },
 ];
