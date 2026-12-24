@@ -752,6 +752,7 @@ type CarrierRule = {
   byName?: boolean;
   byPolicy?: boolean;
   wait?: number;
+  strict?: boolean; // only the bank pattern, never the name match (another account shares the name)
 };
 const CARRIER_RULES: CarrierRule[] = [
   { name: "Trexis", bank: /TREXIS INSURANCE/i, co: /trexis/i, byName: true },
@@ -768,7 +769,7 @@ const CARRIER_RULES: CarrierRule[] = [
     co: /excellent|ignition/i,
   },
   { name: "Artesia", bank: /Artesia Underwri/i, co: /artesia/i },
-  { name: "Quantum", bank: /Quantum Alliance/i, co: /quantum/i },
+  { name: "Quantum", bank: /Quantum Allian/i, co: /quantum/i },
   { name: "Alinsco", bank: /ALINSCO/i, co: /alinsco/i },
   { name: "Gainsco", bank: /GAINSCO/i, co: /gainsco/i },
   {
@@ -776,6 +777,7 @@ const CARRIER_RULES: CarrierRule[] = [
     bank: /PROG COUNTY MUT|PROGRESSIVE INS (OH|\d)/i,
     co: /progressive/i,
     wait: 3,
+    strict: true,
   },
   { name: "Kemper", bank: /Kemper Auto/i, co: /kemper/i, byName: true },
   { name: "Falcon", bank: /FALCON INSUR CO\b/i, co: /falcon/i },
@@ -816,7 +818,13 @@ const CARRIER_RULES: CarrierRule[] = [
     co: /next insurance|ergo next/i,
     wait: 3,
   },
-  { name: "Loop", bank: /LOOP INSURANCE(?! S)/i, co: /loop/i, wait: 3 },
+  {
+    name: "Loop",
+    bank: /LOOP INSURANCE(?! S)/i,
+    co: /loop/i,
+    wait: 3,
+    strict: true,
+  },
   { name: "Safeway", bank: /safeway/i, co: /safeway/i, wait: 3 },
   {
     name: "BlueFire",
@@ -835,9 +843,54 @@ const CARRIER_RULES: CarrierRule[] = [
 const NOT_PREMIUM =
   /commis|comm\b|txcomm|agycomm|com ?sec|payroll|monthly eft|acctverify|cons pay|desc date:comms|ach pmt|upload sec|reversal/i;
 
+// Name match for drafts the list above doesn't catch. The bank cuts names to 16 letters and
+// shortens words ("QUANTUM ALLIANC", "AMER ACCESS CAS"), so each bank word must be the start
+// of the next word of the company name. Score = share of the bank's letters that line up.
+// 80%+ makes the draft a candidate; it still has to match the amount to count as charged.
+const NAME_MATCH = 0.8;
+const GENERIC_CO =
+  /^(insurance|insur|ins|company|co|casualty|cas|mutual|county|group|agency|services|general|national|american|amer|texas|tx|lloyds|exchange|managing|underwriters?|underwriting|specialty|personal|lines|auto|automobile|corp|corporation|the|and|of|mga|inc|llc)$/i;
+const bankCoName = (t: any) => {
+  const m = /ORIG CO NAME:\s*(.*?)\s+ORIG ID:/i.exec(t.name || "");
+  return (m ? m[1] : t.name || "").toUpperCase().trim();
+};
+const coWords = (s: string) =>
+  (s || "").toUpperCase().match(/[A-Z0-9]+/g) || [];
+function nameScore(bank: string, company: string) {
+  const b = coWords(bank).filter((w) => /[A-Z]/.test(w)); // numbers don't count
+  const c = coWords(company);
+  const total = b.reduce((s, w) => s + w.length, 0);
+  if (!total) return 0;
+  let j = 0;
+  let got = 0;
+  let hits = 0;
+  let real = false; // at least one word that says who it is, not just "INSURANCE"
+  for (const w of b) {
+    let k = j;
+    while (k < c.length && !c[k].startsWith(w)) k++;
+    if (k >= c.length) continue;
+    got += w.length;
+    hits++;
+    if (!GENERIC_CO.test(c[k])) real = true;
+    j = k + 1;
+  }
+  return real || hits >= 2 ? got / total : 0;
+}
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 type CarrierMatch = {
   carrier: string;
-  status: "charged" | "waiting" | "missing" | "unknown" | "fee" | "verified";
+  status:
+    | "charged"
+    | "waiting"
+    | "missing"
+    | "differs"
+    | "unknown"
+    | "fee"
+    | "verified";
+  expected?: number; // differs: the premium on the receipt
+  nameMatch?: number; // matched by name, not by the list: score in %
+  bankName?: string; // the bank's company name on that draft
   date?: string; // bank date of the draft
   amount?: number; // the whole draft
   count?: number; // receipts in that draft
@@ -875,8 +928,62 @@ function buildCarrierChecks(
     "",
   );
   const ref = lastBank || new Date().toISOString().slice(0, 10);
+  const listed = (t: any) =>
+    CARRIER_RULES.some((x) => x.bank.test(t.name || ""));
+  const unlisted = plaid.filter(
+    (t: any) => !listed(t) && !NOT_PREMIUM.test(t.name || ""),
+  );
 
-  for (const rule of CARRIER_RULES) {
+  // Companies with no rule: they get one once a bank draft matches their name 80%+
+  const unknownCos = new Set<string>();
+  days.forEach((d) =>
+    d.receipts.forEach((r) =>
+      r.rows.forEach((row) => {
+        const co = (row.company || "").trim();
+        if (co && !CARRIER_RULES.some((x) => x.co.test(co))) unknownCos.add(co);
+      }),
+    ),
+  );
+  const rules: CarrierRule[] = [
+    ...CARRIER_RULES,
+    ...[...unknownCos]
+      .filter((co) =>
+        unlisted.some((t: any) => nameScore(bankCoName(t), co) >= NAME_MATCH),
+      )
+      .map((co) => ({
+        name: co,
+        bank: /$^/,
+        co: new RegExp(`^\\s*${escapeRe(co)}\\s*$`, "i"),
+      })),
+  ];
+  // Names to compare for each carrier: its short name and every Matrix company name it covers
+  const namesOf = new Map<CarrierRule, Set<string>>();
+  rules.forEach((rule) => namesOf.set(rule, new Set([rule.name])));
+  days.forEach((d) =>
+    d.receipts.forEach((r) =>
+      r.rows.forEach((row) => {
+        const rule = rules.find((x) => x.co.test(row.company || ""));
+        if (rule && row.company) namesOf.get(rule)!.add(row.company.trim());
+      }),
+    ),
+  );
+  // Each draft the list doesn't know goes to the one carrier whose name it matches best
+  const byNameOwner = new Map<any, { rule: CarrierRule; score: number }>();
+  unlisted.forEach((t: any) => {
+    const bank = bankCoName(t);
+    let best: { rule: CarrierRule; score: number } | null = null;
+    rules.forEach((rule) => {
+      if (rule.strict) return;
+      namesOf.get(rule)!.forEach((n) => {
+        const score = nameScore(bank, n);
+        if (score >= NAME_MATCH && (!best || score > best.score))
+          best = { rule, score };
+      });
+    });
+    if (best) byNameOwner.set(t, best);
+  });
+
+  for (const rule of rules) {
     // What we collected for this carrier: one item per policy line (premium only, not our
     // fees). Two lines on one receipt can be drafted separately (Next: GL and Tools)
     type Item = {
@@ -911,7 +1018,8 @@ function buildCarrierChecks(
     // The carrier's drafts in the bank (Plaid: positive = money out), and its refunds
     const matching = plaid.filter(
       (t: any) =>
-        rule.bank.test(t.name || "") && !NOT_PREMIUM.test(t.name || ""),
+        (rule.bank.test(t.name || "") || byNameOwner.get(t)?.rule === rule) &&
+        !NOT_PREMIUM.test(t.name || ""),
     );
     // Pending charges count too (debit card charges stay pending a day or two),
     // unless the settled copy is already there (same amount within 5 days)
@@ -969,6 +1077,11 @@ function buildCarrierChecks(
         days: ds,
         pending: !!t.pending,
       };
+      const fz = byNameOwner.get(t);
+      if (fz) {
+        m.nameMatch = Math.round(fz.score * 100);
+        m.bankName = bankCoName(t);
+      }
       picked.forEach((p) => (p.done = m));
     };
 
@@ -1117,6 +1230,31 @@ function buildCarrierChecks(
       if (found) take(found, t);
     }
 
+    // Drafts from this carrier that matched nothing: point each at the open receipt closest in
+    // amount (receipt up to 21 days before, or 4 after), if within 20% or $25 of it
+    const hints = new Map<string, any>();
+    for (const t of drafts) {
+      if (usedDrafts.has(t)) continue;
+      const lo = new Date(t.date + "T12:00:00");
+      lo.setDate(lo.getDate() - 21);
+      const hi = new Date(t.date + "T12:00:00");
+      hi.setDate(hi.getDate() + 4);
+      const from = lo.toISOString().slice(0, 10);
+      const to = hi.toISOString().slice(0, 10);
+      const best = items
+        .filter(
+          (i) =>
+            !i.done &&
+            !hints.has(i.key) &&
+            i.dateKey >= from &&
+            i.dateKey <= to,
+        )
+        .map((i) => ({ i, diff: Math.abs(i.amount - cents(t.amount)) }))
+        .filter((x) => x.diff <= Math.max(2500, x.i.amount * 0.2))
+        .sort((a, b) => a.diff - b.diff)[0];
+      if (best) hints.set(best.i.key, t);
+    }
+
     // One answer per receipt and carrier: charged only when every line was charged
     const byKey = new Map<string, Item[]>();
     items.forEach((i) => byKey.set(i.key, [...(byKey.get(i.key) || []), i]));
@@ -1151,6 +1289,8 @@ function buildCarrierChecks(
                 i.amount === cents(d.amount) || openSum === cents(d.amount),
             ),
         );
+        const hint = hints.get(key);
+        const fz = hint && byNameOwner.get(hint);
         m = back
           ? {
               carrier: rule.name,
@@ -1160,12 +1300,23 @@ function buildCarrierChecks(
               waitedDays: waited,
               wait,
             }
-          : {
-              carrier: rule.name,
-              status: waited <= wait ? "waiting" : "missing",
-              waitedDays: waited,
-              wait,
-            };
+          : hint
+            ? {
+                carrier: rule.name,
+                status: "differs",
+                date: hint.date,
+                amount: hint.amount,
+                expected: openSum / 100,
+                pending: !!hint.pending,
+                nameMatch: fz ? Math.round(fz.score * 100) : undefined,
+                bankName: fz ? bankCoName(hint) : undefined,
+              }
+            : {
+                carrier: rule.name,
+                status: waited <= wait ? "waiting" : "missing",
+                waitedDays: waited,
+                wait,
+              };
       }
       out.set(key, [...(out.get(key) || []), m]);
     });
@@ -1181,7 +1332,7 @@ function buildCarrierChecks(
       const unknown = [
         ...new Set(
           prem
-            .filter((row) => !CARRIER_RULES.some((x) => x.co.test(row.company)))
+            .filter((row) => !rules.some((x) => x.co.test(row.company)))
             .map((row) => row.company.trim() || "No company"),
         ),
       ];
@@ -1244,7 +1395,10 @@ function CarrierPill({ m }: { m: CarrierMatch }) {
       <span
         title={
           `${m.carrier} drafted ${fmt(m.amount || 0)} on ${shortDay(m.date!)} for ${m.count} receipt${m.count === 1 ? "" : "s"}` +
-          (grouped ? ` from ${m.days!.map(shortDay).join(", ")}` : "")
+          (grouped ? ` from ${m.days!.map(shortDay).join(", ")}` : "") +
+          (m.nameMatch
+            ? `\nMatched by name, not by the carrier list: the bank says "${m.bankName}" (${m.nameMatch}%). If this is the wrong carrier, send the bank line so it can be added to the list.`
+            : "")
         }
         className="text-xs px-2 py-0.5 rounded flex-shrink-0 bg-green-50 text-green-700"
       >
@@ -1254,6 +1408,20 @@ function CarrierPill({ m }: { m: CarrierMatch }) {
       </span>
     );
   }
+  if (m.status === "differs")
+    return (
+      <span
+        title={
+          `${m.carrier} drafted ${fmt(m.amount || 0)} on ${shortDay(m.date!)}${m.pending ? " (pending)" : ""}, but the premium on this receipt is ${fmt(m.expected || 0)}. Check the amount in the company's system.` +
+          (m.nameMatch
+            ? `\nMatched by name: the bank says "${m.bankName}" (${m.nameMatch}%).`
+            : "")
+        }
+        className="text-xs px-2 py-0.5 rounded flex-shrink-0 bg-orange-100 text-orange-800 font-semibold"
+      >
+        ≠ {m.carrier} drew {fmt(m.amount || 0)} {shortDay(m.date!)} · check
+      </span>
+    );
   if (m.status === "waiting")
     return (
       <span
@@ -1476,7 +1644,9 @@ function ReceiptCard({
               ) : (
                 <CarrierPill m={m} />
               )}
-              {(m.status === "missing" || m.status === "unknown") &&
+              {(m.status === "missing" ||
+                m.status === "unknown" ||
+                m.status === "differs") &&
                 onCarrierVerify && (
                   <button
                     onClick={() => {
@@ -2968,9 +3138,14 @@ function DayBlock({
     (m) => m.status === "charged" || m.status === "verified",
   ).length;
   const cUnknown = carrierAll.filter((m) => m.status === "unknown").length;
+  const cDiffers = carrierAll.filter((m) => m.status === "differs").length;
   const carrierPill = !carrierAll.length ? null : cMissing ? (
     <span className="text-xs px-1.5 py-0.5 bg-red-100 text-red-700 rounded font-semibold">
       ⚠ {cMissing} not charged by carrier
+    </span>
+  ) : cDiffers ? (
+    <span className="text-xs px-1.5 py-0.5 bg-orange-100 text-orange-800 rounded font-semibold">
+      ≠ {cDiffers} carrier amount different
     </span>
   ) : cUnknown ? (
     <span className="text-xs px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded font-semibold">
