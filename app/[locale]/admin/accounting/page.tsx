@@ -1004,6 +1004,8 @@ function buildCarrierChecks(
         if (r.isVoided) return;
         r.rows.forEach((row) => {
           if (!rule.co.test(row.company)) return;
+          // Forwarded: the customer paid the carrier directly, so no draft in our bank
+          if (row.method === "Forward") return;
           const amt = cents(row.premium);
           if (amt < 100) return; // $0.01 account checks and refunds aren't drafted
           items.push({
@@ -1332,7 +1334,8 @@ function buildCarrierChecks(
     d.receipts.forEach((r) => {
       if (r.isVoided) return;
       const key = `${r.receiptNo}_${r.dateKey}`;
-      const prem = r.rows.filter((row) => cents(row.premium) >= 100);
+      const premAll = r.rows.filter((row) => cents(row.premium) >= 100);
+      const prem = premAll.filter((row) => row.method !== "Forward");
       const unknown = [
         ...new Set(
           prem
@@ -1344,7 +1347,7 @@ function buildCarrierChecks(
         carrier: c,
         status: "unknown",
       }));
-      if (!prem.length) extra.push({ carrier: "Fee only", status: "fee" });
+      if (!premAll.length) extra.push({ carrier: "Fee only", status: "fee" });
       if (extra.length) out.set(key, [...(out.get(key) || []), ...extra]);
     }),
   );
