@@ -22,7 +22,7 @@ const sourceLang = direction === "to-es" ? "English" : "Spanish";
         "Authorization": `Bearer ${process.env.OPENAI_API_KEY}`,
       },
       body: JSON.stringify({
-        model: "gpt-4o-mini",
+        model: process.env.OPENAI_TRANSLATE_MODEL || "gpt-4o-mini",
         max_tokens: 1024,
         temperature: 0.2,
         messages: [
@@ -50,6 +50,9 @@ ${hasPlaceholder ? "10" : "9"}. Return ONLY the translated text — no explanati
     });
 
     const data = await res.json();
+    // Pass on OpenAI's own reason (e.g. out of credit) instead of a generic error
+    if (!res.ok)
+      throw new Error(data?.error?.message || `OpenAI error ${res.status}`);
     const translated = data.choices?.[0]?.message?.content?.trim();
     if (!translated) throw new Error("No translation returned");
     return NextResponse.json({ translated });

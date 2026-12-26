@@ -1,6 +1,7 @@
 // app/[locale]/admin/accounting/_components/CashPayrollCard.tsx
-// "− Cash payroll" and "− Referral paid" in the revenue row: cash paid to employees,
-// and referral fees paid out, entered by hand. Same card, `kind` picks which.
+// "− Cash payroll", "− Referral paid" and "− Loan given" in the revenue row: cash paid
+// to employees, referral fees paid out, and money lent (less what came back). Entered
+// by hand, plus the bank lines picked in the Bank check. Same card, `kind` picks which.
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
@@ -22,7 +23,12 @@ export type CashPayrollEntry = {
   name: string;
   amount: number;
   note?: string;
+  kind?: string; // "loan" = given, "loan_back" = paid back to us
+  bank?: boolean; // from the Bank check: undone there, not here
 };
+// A loan paid back counts against the loans given
+const signedAmount = (e: CashPayrollEntry) =>
+  e.kind === "loan_back" ? -e.amount : e.amount;
 
 function fmt(n: number) {
   return new Intl.NumberFormat("en-US", {
@@ -34,7 +40,7 @@ function fmt(n: number) {
 const TEXT = {
   payroll: {
     label: "Cash payroll",
-    heading: "Cash paid to employees",
+    heading: "Paid to employees outside Intuit (cash, checks)",
     who: "Employee",
     sizeKey: SIZE_KEY,
   },
@@ -44,21 +50,38 @@ const TEXT = {
     who: "Paid to (who referred)",
     sizeKey: "referral_paid_box_size",
   },
+  loan: {
+    label: "Loan given",
+    heading: "Loans given and paid back",
+    who: "Who",
+    sizeKey: "loan_given_box_size",
+  },
 };
 
 export default function CashPayrollCard({
   kind = "payroll",
   monthKey,
-  entries,
+  entries: own,
+  bankEntries = [],
   onAdd,
   onDelete,
 }: {
-  kind?: "payroll" | "referral";
+  kind?: "payroll" | "referral" | "loan";
   monthKey: string;
   entries: CashPayrollEntry[];
-  onAdd: (e: { date: string; name: string; amount: number }) => Promise<void>;
+  bankEntries?: CashPayrollEntry[]; // lines picked in the Bank check
+  onAdd: (e: {
+    date: string;
+    name: string;
+    amount: number;
+    kind?: string;
+  }) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
 }) {
+  const entries = [...own, ...bankEntries].sort((a, b) =>
+    a.date.localeCompare(b.date),
+  );
+  const [back, setBack] = useState(false); // loan: adding money paid back
   const today = new Date().toLocaleDateString("en-CA", {
     timeZone: "America/Chicago",
   });
@@ -70,7 +93,7 @@ export default function CashPayrollCard({
   const [amount, setAmount] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const total = entries.reduce((s, e) => s + e.amount, 0);
+  const total = entries.reduce((s, e) => s + signedAmount(e), 0);
   const t = TEXT[kind];
   const boxRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -109,7 +132,12 @@ export default function CashPayrollCard({
     setBusy(true);
     setError("");
     try {
-      await onAdd({ date, name: name.trim(), amount: n });
+      await onAdd({
+        date,
+        name: name.trim(),
+        amount: n,
+        ...(kind === "loan" ? { kind: back ? "loan_back" : "loan" } : {}),
+      });
       setName("");
       setAmount("");
     } catch (e) {
@@ -154,7 +182,7 @@ export default function CashPayrollCard({
                 }
               : { width: 384 }
           }
-          className={`absolute top-full ${kind === "referral" ? "right-0" : "left-0"} mt-1 z-20 bg-white border border-gray-200 rounded-lg shadow-lg p-3 flex flex-col resize overflow-hidden min-w-[20rem] min-h-[16rem] max-w-[90vw] max-h-[80vh]`}
+          className={`absolute top-full ${kind === "payroll" ? "left-0" : "right-0"} mt-1 z-20 bg-white border border-gray-200 rounded-lg shadow-lg p-3 flex flex-col resize overflow-hidden min-w-[20rem] min-h-[16rem] max-w-[90vw] max-h-[80vh]`}
         >
           <p className="text-xs font-semibold text-gray-700 mb-2 flex justify-between">
             {t.heading}
@@ -162,6 +190,19 @@ export default function CashPayrollCard({
               drag corner ↘ to resize
             </span>
           </p>
+          {kind === "loan" && (
+            <div className="flex gap-1 mb-1.5 text-xs">
+              {[false, true].map((b) => (
+                <button
+                  key={String(b)}
+                  onClick={() => setBack(b)}
+                  className={`flex-1 py-1 rounded border font-semibold ${back === b ? (b ? "bg-green-600 border-green-600 text-white" : "bg-red-600 border-red-600 text-white") : "border-gray-300 text-gray-600"}`}
+                >
+                  {b ? "+ Paid back to us" : "− Loan given"}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="flex gap-1.5 mb-1.5">
             <input
               type="date"
@@ -221,20 +262,33 @@ export default function CashPayrollCard({
                   title={e.name || ""}
                 >
                   {e.name || "—"}
+                  {e.bank && (
+                    <span className="ml-1 text-[10px] text-blue-500">bank</span>
+                  )}
                 </span>
-                <span className="font-semibold text-red-600">
-                  {fmt(e.amount)}
-                </span>
-                <button
-                  onClick={() =>
-                    confirm(
-                      `Delete ${fmt(e.amount)}${e.name ? ` for ${e.name}` : ""}?`,
-                    ) && onDelete(e._id)
-                  }
-                  className="p-0.5 text-gray-300 hover:text-red-600"
+                <span
+                  className={`font-semibold ${signedAmount(e) < 0 ? "text-green-600" : "text-red-600"}`}
                 >
-                  <Trash2 className="w-3 h-3" />
-                </button>
+                  {signedAmount(e) < 0 ? "+" : "−"}
+                  {fmt(Math.abs(e.amount))}
+                </span>
+                {e.bank ? (
+                  <span
+                    className="w-4"
+                    title="From the Bank check: undo it there"
+                  />
+                ) : (
+                  <button
+                    onClick={() =>
+                      confirm(
+                        `Delete ${fmt(e.amount)}${e.name ? ` for ${e.name}` : ""}?`,
+                      ) && onDelete(e._id)
+                    }
+                    className="p-0.5 text-gray-300 hover:text-red-600"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                )}
               </div>
             ))}
           </div>

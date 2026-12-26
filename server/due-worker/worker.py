@@ -1614,7 +1614,7 @@ def ai_next_action(policy, names, obs, history, hints="", shot=""):
     )
     content = [{"type": "text", "text": prompt}]
     if shot:
-        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{shot}", "detail": "high"}})
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{shot}", "detail": os.getenv("DUE_SHOT_DETAIL", "high")}})
     try:
         r = requests.post("https://api.openai.com/v1/chat/completions",
                           headers={"Authorization": f"Bearer {key}"}, timeout=90,

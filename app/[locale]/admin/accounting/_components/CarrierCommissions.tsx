@@ -17,7 +17,7 @@ const CARRIERS: [string, RegExp][] = [
   ["Apollo", /APOLLO MANAGING/i],
   ["Excellent", /EXC?E?LL?ENT INSURA/i],
   ["Artesia", /ARTESIA/i],
-  ["Quantum", /QUANTUM ALLIANCE/i],
+  ["Quantum", /QUANTUM ALLIAN/i],
   ["Alinsco", /ALINSCO/i],
   ["Gainsco", /GAINSCO/i],
   ["Progressive", /PROGRESSIVE|PROG COUNTY/i],
@@ -31,7 +31,7 @@ const CARRIERS: [string, RegExp][] = [
   ["Hillco", /HILLCO/i],
   ["Wellington", /WELLINGTON/i],
   ["THREE", /THREE INSURANCE/i],
-  ["Southern General", /SOUTHERN GENERAL|SGA-Auto/i],
+  ["Southern General", /SOUTHERN GENERAL|SGA[- ]?AUTO/i],
   ["Trinity", /\bTRINITY\b/i],
   ["Entegra", /ENTEGRA/i],
   ["Acacia", /ACACIA/i],
@@ -39,11 +39,12 @@ const CARRIERS: [string, RegExp][] = [
   ["Loop", /LOOP INSURANCE/i],
   ["Safeway", /SAFEWAY/i],
   ["BlueFire", /BLUEFIRE|Home State Count/i],
-  ["AssuranceAmerica", /\bIMIC\b|AAMGA/i],
+  ["AssuranceAmerica", /\bIMIC\b|AAMGA|ORIG CO NAME:\s*AAIC\b/i],
   ["Mexico", /ADVENTUREMEX|MEX INSURANCE/i],
   ["Patriot", /MAJOR GENER|PATRIOT/i],
   ["Propeller", /PROPELLER/i],
   ["Sycamore", /SYCAMORE/i],
+  ["Root", /ORIG CO NAME:\s*Root\b/i],
 ];
 // Carriers appointed through First Connect: their commission comes in First
 // Connect's deposit, so they're checked through First Connect's
@@ -142,6 +143,11 @@ const origName = (name: string) => {
 };
 export const carrierOf = (name: string) =>
   CARRIERS.find(([, re]) => re.test(name))?.[0] || origName(name);
+/** A carrier from the list above (null for anything else) */
+export const knownCarrier = (name: string) =>
+  NOT_CARRIER.test(name)
+    ? null
+    : CARRIERS.find(([, re]) => re.test(name))?.[0] || null;
 
 const cents = (n: number) => Math.round(n * 100);
 const dayMs = 86400000;
@@ -205,6 +211,17 @@ function fmt(n: number) {
     currency: "USD",
   }).format(n);
 }
+// Like the bank: money in is green "+", money out is red "−"
+const signed = (n: number) =>
+  (n > 0 ? "+" : n < 0 ? "−" : "") + fmt(Math.abs(n));
+const signColor = (n: number) =>
+  n > 0 ? "text-green-700" : n < 0 ? "text-red-600" : "text-gray-400";
+// The bank's "CO ENTRY DESCR" (PREMPAY1, CONS CP, INSURANCE…)
+const entryDescr = (name: string) =>
+  (name.match(/CO ENTRY DESCR:\s*([^\s]+(?:\s[^\s:]+)?)/i)?.[1] || "")
+    .replace(/SEC$/i, "")
+    .trim()
+    .toUpperCase();
 const monthOf = (d: string) => d.slice(0, 7);
 const monthLabel = (m: string) =>
   new Date(m + "-01T12:00:00").toLocaleDateString("en-US", { month: "short" });
@@ -237,6 +254,22 @@ export default function CarrierCommissions({
   const lines = all.filter((l) => countsAsCommission(l, deposits.notes));
   const unclear = all.filter((l) => !l.sure && !deposits.notes.has(l.id));
   const reviewed = all.filter((l) => !l.sure && deposits.notes.has(l.id));
+  // A carrier deposit with the same description as that carrier's premium drafts
+  // is most likely a premium refund (a cancellation), not commission
+  const looksLikeRefund = (l: CommissionLine) => {
+    const d = entryDescr(l.name);
+    return (
+      l.amount > 0 &&
+      !!d &&
+      plaidTransactions.some(
+        (t) =>
+          t.amount > 0 &&
+          !CHARGEBACK.test(t.name || "") &&
+          carrierOf(t.name || "") === l.carrier &&
+          entryDescr(t.name || "") === d,
+      )
+    );
+  };
   const dates = plaidTransactions
     .map((t) => t.date)
     .filter(Boolean)
@@ -373,14 +406,18 @@ export default function CarrierCommissions({
         </div>
         <div className="flex items-center gap-2">
           {unclear.length > 0 && (
-            <span className="text-xs px-2 py-0.5 rounded bg-red-100 text-red-700 font-semibold">
+            <button
+              onClick={() => setOpen(true)}
+              className="text-xs px-2 py-0.5 rounded bg-red-100 text-red-700 font-semibold hover:bg-red-200"
+            >
               ? {unclear.length} deposit{unclear.length !== 1 ? "s" : ""} to
               check
-            </span>
+            </button>
           )}
           {late.length > 0 && (
             <span
-              className="text-xs px-2 py-0.5 rounded bg-red-100 text-red-700 font-semibold"
+              onClick={() => setOpen(true)}
+              className="text-xs px-2 py-0.5 rounded bg-red-100 text-red-700 font-semibold cursor-pointer"
               title={late.map((r) => `${r.carrier}: ${r.days} days`).join("\n")}
             >
               ⚠ {late.length} carrier{late.length !== 1 ? "s" : ""} not paying
@@ -389,6 +426,11 @@ export default function CarrierCommissions({
           )}
           <button
             onClick={() => setOpen(!open)}
+            title={
+              open
+                ? "Hide the lists"
+                : "Show deposits to check and all carriers"
+            }
             className="p-1 hover:bg-gray-100 rounded"
           >
             <ChevronDown
@@ -446,11 +488,11 @@ export default function CarrierCommissions({
       </div>
 
       {/* Deposits that don't say commission: accounting decides */}
-      {(unclear.length > 0 || (open && reviewed.length > 0)) && (
+      {open && (unclear.length > 0 || reviewed.length > 0) && (
         <div className="mb-4 border border-red-200 rounded-lg overflow-hidden">
           <div className="bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700">
-            Carrier deposits to check: not clearly commission. Not counted until
-            marked.
+            Carrier money to check: the bank line doesn&apos;t say commission.
+            Not counted until marked. Green + is money in, red − is money out.
           </div>
           <table className="w-full text-xs bg-white">
             <tbody className="divide-y divide-gray-100">
@@ -458,13 +500,19 @@ export default function CarrierCommissions({
                 const n = deposits.notes.get(l.id);
                 return (
                   <React.Fragment key={l.id}>
-                    <tr className={n ? "text-gray-600" : "text-red-700"}>
-                      <td className="px-3 py-1.5 w-20">{shortDate(l.date)}</td>
+                    <tr className={n ? "text-gray-500" : "text-gray-800"}>
+                      <td
+                        className={`px-3 py-1.5 w-20 border-l-4 ${n ? "border-transparent" : "border-red-400"}`}
+                      >
+                        {shortDate(l.date)}
+                      </td>
                       <td className="px-3 py-1.5 font-medium w-32">
                         {l.carrier}
                       </td>
-                      <td className="px-3 py-1.5 text-right font-semibold w-24">
-                        {fmt(l.amount)}
+                      <td
+                        className={`px-3 py-1.5 text-right font-semibold w-24 whitespace-nowrap ${signColor(l.amount)}`}
+                      >
+                        {signed(l.amount)}
                       </td>
                       <td
                         className="px-3 py-1.5 text-gray-400 truncate max-w-[260px]"
@@ -478,7 +526,17 @@ export default function CarrierCommissions({
                             : {n.note}
                           </span>
                         ) : (
-                          l.name.replace(/^ORIG CO NAME:\s*/i, "")
+                          <>
+                            {looksLikeRefund(l) && (
+                              <span
+                                className="mr-1.5 px-1.5 py-px rounded bg-amber-100 text-amber-800 font-semibold not-italic"
+                                title="Same bank description as this carrier's premium drafts, so it's most likely premium coming back (a cancellation or overpayment)"
+                              >
+                                Likely premium refund
+                              </span>
+                            )}
+                            {l.name.replace(/^ORIG CO NAME:\s*/i, "")}
+                          </>
                         )}
                       </td>
                       <td className="px-3 py-1.5 text-right whitespace-nowrap">
@@ -592,7 +650,7 @@ export default function CarrierCommissions({
         </div>
       </div>
 
-      {(open || late.length > 0) && (
+      {open && (
         <div className="border border-gray-100 rounded-lg overflow-hidden">
           <table className="w-full text-xs">
             <thead>
@@ -638,7 +696,7 @@ export default function CarrierCommissions({
                       key={i}
                       className={`px-3 py-2 text-right ${n > 0 ? "text-green-700 font-semibold" : n < 0 ? "text-red-600" : "text-gray-300"}`}
                     >
-                      {n ? fmt(n) : "—"}
+                      {n ? signed(n) : "—"}
                     </td>
                   ))}
                   <td className="px-3 py-2 text-gray-600">
@@ -646,8 +704,8 @@ export default function CarrierCommissions({
                       ? `${shortDate(r.last)} (${r.days}d ago)`
                       : "none in bank data"}
                   </td>
-                  <td className="px-3 py-2 text-right text-gray-600">
-                    {r.premium90 ? fmt(r.premium90) : "—"}
+                  <td className="px-3 py-2 text-right text-red-600">
+                    {r.premium90 ? signed(-r.premium90) : "—"}
                   </td>
                   <td className="px-3 py-2">
                     {r.status === "alert" ? (
@@ -674,14 +732,6 @@ export default function CarrierCommissions({
               ))}
             </tbody>
           </table>
-          {!open && (
-            <button
-              onClick={() => setOpen(true)}
-              className="w-full text-[11px] text-gray-500 hover:text-gray-800 py-1.5 bg-gray-50"
-            >
-              Show all carriers
-            </button>
-          )}
         </div>
       )}
     </div>

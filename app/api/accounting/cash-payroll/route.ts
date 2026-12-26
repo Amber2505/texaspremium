@@ -15,8 +15,9 @@ type CashPayrollDoc = {
   amount: number;
   note: string;
   createdAt: Date;
-  kind?: "referral"; // missing = cash payroll
+  kind?: "referral" | "loan" | "loan_back"; // missing = cash payroll
 };
+const KINDS = ["referral", "loan", "loan_back"] as const;
 
 async function coll() {
   return (await clientPromise)
@@ -28,7 +29,7 @@ export async function GET(req: NextRequest) {
   const denied = requireAdmin(req);
   if (denied) return denied;
   const month = req.nextUrl.searchParams.get("month") || "";
-  const referral = req.nextUrl.searchParams.get("kind") === "referral";
+  const kind = req.nextUrl.searchParams.get("kind");
   if (!/^\d{4}-\d{2}$/.test(month))
     return NextResponse.json(
       { error: "month=YYYY-MM required" },
@@ -39,7 +40,13 @@ export async function GET(req: NextRequest) {
   )
     .find({
       date: { $regex: `^${month}` },
-      kind: referral ? "referral" : { $ne: "referral" },
+      // kind=loan brings loans given and paid back; no kind = cash payroll only
+      kind:
+        kind === "referral"
+          ? "referral"
+          : kind === "loan"
+            ? { $in: ["loan", "loan_back"] }
+            : { $nin: [...KINDS] },
     })
     .sort({ date: 1, createdAt: 1 })
     .toArray();
@@ -73,8 +80,8 @@ export async function POST(req: NextRequest) {
       .trim()
       .slice(0, 200),
     createdAt: new Date(),
-    ...((b as { kind?: string }).kind === "referral"
-      ? { kind: "referral" as const }
+    ...(KINDS.includes((b as { kind?: string }).kind as (typeof KINDS)[number])
+      ? { kind: (b as { kind?: string }).kind as (typeof KINDS)[number] }
       : {}),
   };
   const r = await (await coll()).insertOne(doc);

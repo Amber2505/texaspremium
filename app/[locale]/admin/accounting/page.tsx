@@ -16,6 +16,7 @@ import CarrierCommissionsCard, {
   useDepositNotes,
 } from "./_components/CarrierCommissions";
 import BookOfBusiness from "./_components/BookOfBusiness";
+import BankLedger, { classify, ledgerEntries } from "./_components/BankLedger";
 import {
   Upload,
   ChevronDown,
@@ -774,7 +775,7 @@ const CARRIER_RULES: CarrierRule[] = [
   { name: "Gainsco", bank: /GAINSCO/i, co: /gainsco/i },
   {
     name: "Progressive",
-    bank: /PROG COUNTY MUT|PROGRESSIVE INS (OH|\d)/i,
+    bank: /PROG COUNTY MUT|PROGRESSIVE INS (OH|\d)|POS DEBIT PROGRESSIVE/i,
     co: /progressive/i,
     wait: 3,
     strict: true,
@@ -923,6 +924,7 @@ function bizDaysBetween(a: string, b: string) {
 function buildCarrierChecks(
   days: DaySummary[],
   plaid: any[],
+  draftsUsed?: Set<any>, // filled with the drafts matched to receipts or returned
 ): Map<string, CarrierMatch[]> {
   const out = new Map<string, CarrierMatch[]>();
   if (!plaid.length) return out; // bank not loaded yet: show nothing rather than "not charged"
@@ -1065,6 +1067,7 @@ function buildCarrierChecks(
       if (c) {
         usedCredit.add(c);
         returned.push(d);
+        draftsUsed?.add(d);
       }
     });
     const drafts = allDrafts.filter((d: any) => !returned.includes(d));
@@ -1073,6 +1076,7 @@ function buildCarrierChecks(
     const usedDrafts = new Set<any>();
     const take = (picked: Item[], t: any) => {
       usedDrafts.add(t);
+      draftsUsed?.add(t);
       const ds = [...new Set(picked.map((p) => p.dateKey))].sort();
       const m: CarrierMatch = {
         carrier: rule.name,
@@ -3989,12 +3993,41 @@ export default function AccountingPage() {
   // Accounting's decisions on carrier deposits that aren't clearly commission
   const deposits = useDepositNotes();
   const [referrals, setReferrals] = useState<CashPayrollEntry[]>([]);
+  const [loans, setLoans] = useState<CashPayrollEntry[]>([]);
 
   const monthKey = getMonthKey(viewYear, viewMonth);
   // Carrier drafts in the bank (Plaid) matched to what we collected for each carrier
-  const carrierChecks = React.useMemo(
-    () => buildCarrierChecks([...prevDays, ...days], plaidTransactions),
-    [prevDays, days, plaidTransactions],
+  const [carrierChecks, carrierDraftsUsed] = React.useMemo(() => {
+    const used = new Set<any>();
+    return [
+      buildCarrierChecks([...prevDays, ...days], plaidTransactions, used),
+      used,
+    ] as const;
+  }, [prevDays, days, plaidTransactions]);
+  // Receipts of this month and last (a Zelle can come in a day or two later)
+  const allReceipts = React.useMemo(
+    () => [...prevDays, ...days].flatMap((d) => d.receipts),
+    [prevDays, days],
+  );
+  // Referral paid / loans that staff picked in the bank check (shown in the cards)
+  const bankEntries = React.useMemo(
+    () =>
+      ledgerEntries(
+        classify(
+          plaidTransactions,
+          monthKey,
+          carrierDraftsUsed,
+          deposits.notes,
+          allReceipts,
+        ),
+      ),
+    [
+      plaidTransactions,
+      monthKey,
+      carrierDraftsUsed,
+      deposits.notes,
+      allReceipts,
+    ],
   );
   // Apply staff verifications: a verified check stays verified unless the carrier is charged
   const carrierShown = React.useMemo(() => {
@@ -4068,6 +4101,7 @@ export default function AccountingPage() {
     loadCashPayroll();
     loadCarrierVerified();
     loadReferrals();
+    loadLoans();
     setSquareByDate({});
     setSquarePayouts([]);
     setGlobalRecon(null);
@@ -4163,6 +4197,47 @@ export default function AccountingPage() {
       body: JSON.stringify({ id }),
     });
     await loadReferrals();
+  };
+
+  // Loans given / paid back in cash (bank ones come from the Bank check)
+  const loadLoans = async () => {
+    try {
+      const r = await fetch(
+        `/api/accounting/cash-payroll?month=${monthKey}&kind=loan`,
+        { cache: "no-store" },
+      );
+      if (r.ok) setLoans((await r.json()).entries || []);
+      else console.error("Couldn't load loans", r.status);
+    } catch {
+      /* silent */
+    }
+  };
+
+  const addLoan = async (e: {
+    date: string;
+    name: string;
+    amount: number;
+    kind?: string;
+  }) => {
+    const r = await fetch("/api/accounting/cash-payroll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...e, kind: e.kind || "loan" }),
+    });
+    if (!r.ok)
+      throw new Error(
+        (await r.json().catch(() => ({}))).error || "Couldn't save",
+      );
+    await loadLoans();
+  };
+
+  const deleteLoan = async (id: string) => {
+    await fetch("/api/accounting/cash-payroll", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    await loadLoans();
   };
 
   const deleteCashPayroll = async (id: string) => {
@@ -4753,12 +4828,23 @@ export default function AccountingPage() {
                           );
 
                         const grossRevenue = totalFees + monthCommission;
-                        const monthCashPayroll = cashPayroll.reduce(
-                          (s, e) => s + e.amount,
-                          0,
-                        );
-                        const monthReferrals = referrals.reduce(
-                          (s, e) => s + e.amount,
+                        // Cash payroll: entered on the card + checks/Zelle picked as Payroll in the Bank check
+                        const monthCashPayroll = [
+                          ...cashPayroll,
+                          ...bankEntries.payroll,
+                        ].reduce((s, e) => s + e.amount, 0);
+                        // Referral paid: entered on the card + picked in the Bank check
+                        const monthReferrals = [
+                          ...referrals,
+                          ...bankEntries.referral,
+                        ].reduce((s, e) => s + e.amount, 0);
+                        // Loans given less loans paid back (card + Bank check)
+                        const monthLoans = [
+                          ...loans,
+                          ...bankEntries.loan,
+                        ].reduce(
+                          (s, e) =>
+                            s + (e.kind === "loan_back" ? -e.amount : e.amount),
                           0,
                         );
                         const netRevenue =
@@ -4766,7 +4852,8 @@ export default function AccountingPage() {
                           monthPayroll -
                           monthPayrollFees -
                           monthCashPayroll -
-                          monthReferrals;
+                          monthReferrals -
+                          monthLoans;
 
                         return (
                           <>
@@ -4827,7 +4914,7 @@ export default function AccountingPage() {
                             </div>
 
                             {/* Row 1b — outflows + net */}
-                            <div className="grid grid-cols-6 gap-3 mb-4 pb-4 border-b border-gray-100">
+                            <div className="grid grid-cols-7 gap-3 mb-4 pb-4 border-b border-gray-100">
                               <div>
                                 <p className="text-xs text-gray-500 mb-0.5">
                                   Gross revenue
@@ -4883,6 +4970,7 @@ export default function AccountingPage() {
                               <CashPayrollCard
                                 monthKey={monthKey}
                                 entries={cashPayroll}
+                                bankEntries={bankEntries.payroll}
                                 onAdd={addCashPayroll}
                                 onDelete={deleteCashPayroll}
                               />
@@ -4890,8 +4978,17 @@ export default function AccountingPage() {
                                 kind="referral"
                                 monthKey={monthKey}
                                 entries={referrals}
+                                bankEntries={bankEntries.referral}
                                 onAdd={addReferral}
                                 onDelete={deleteReferral}
+                              />
+                              <CashPayrollCard
+                                kind="loan"
+                                monthKey={monthKey}
+                                entries={loans}
+                                bankEntries={bankEntries.loan}
+                                onAdd={addLoan}
+                                onDelete={deleteLoan}
                               />
                               <div className="flex items-center">
                                 <span className="text-xl text-gray-300 font-light mr-2">
@@ -5118,6 +5215,17 @@ export default function AccountingPage() {
                       setViewYear(y);
                       setViewMonth(m);
                     }}
+                  />
+                )}
+
+                {/* Every bank transaction needs a reason */}
+                {plaidTransactions.length > 0 && (
+                  <BankLedger
+                    plaidTransactions={plaidTransactions}
+                    monthKey={monthKey}
+                    draftsUsed={carrierDraftsUsed}
+                    deposits={deposits}
+                    receipts={allReceipts}
                   />
                 )}
 
