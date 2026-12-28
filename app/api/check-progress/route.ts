@@ -71,14 +71,40 @@ export async function GET(request: Request) {
     // ✅ If email/card missing, try to get from completed_payments
     let customerEmail = link.customerEmail || "";
     let cardLast4 = link.cardLast4 || "";
+    // For the consent form: name typed at Square checkout, the card's billing ZIP
+    // and Square's ZIP check (kept on the link once found; payments expire in 24h)
+    let payerName = link.payerName || "";
+    let billingZip = link.billingZip || "";
+    let avsStatus = link.avsStatus || "";
 
-    if (!customerEmail || !cardLast4) {
+    if (
+      !customerEmail ||
+      !cardLast4 ||
+      (link.completedStages?.consent !== true && !billingZip)
+    ) {
       try {
         const paymentsCollection = db.collection("completed_payments");
-        const payment = await paymentsCollection.findOne(
-          { customerPhone: link.customerPhone },
-          { sort: { processedAt: -1 } }
-        );
+        // This link's own payment first (the webhook saves its id on the link)
+        const payment =
+          (link.squarePaymentId
+            ? await paymentsCollection.findOne({ _id: link.squarePaymentId })
+            : null) ||
+          (await paymentsCollection.findOne(
+            { customerPhone: link.customerPhone },
+            { sort: { processedAt: -1 } }
+          ));
+
+        if (payment && (!payerName || !billingZip)) {
+          payerName = payerName || payment.payerName || payment.customerName || "";
+          if (payerName === "Online Customer") payerName = "";
+          billingZip = billingZip || payment.billingZip || "";
+          avsStatus = avsStatus || payment.avsStatus || "";
+          if (payerName || billingZip)
+            await collection.updateOne(
+              { _id: link._id },
+              { $set: { payerName, billingZip, avsStatus } }
+            );
+        }
 
         if (payment) {
           if (!customerEmail && payment.customerEmail) {
@@ -170,6 +196,9 @@ export async function GET(request: Request) {
       customerPhone: link.customerPhone,
       customerEmail,
       cardLast4,
+      payerName,
+      billingZip,
+      avsStatus,
       language: link.language,
     },
     });

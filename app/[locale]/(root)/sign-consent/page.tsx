@@ -52,7 +52,16 @@ export default function SignConsentPage({ params }: PageProps) {
   const [isSigned, setIsSigned] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [agreedToTerms, setAgreedToTerms] = useState(false);
+  // One checkbox now covers both the terms and the billing-ZIP statement
   const [avsAttested, setAvsAttested] = useState(false);
+  // From the Square payment: the name typed at checkout (may not be the card
+  // owner), the card's billing ZIP and Square's ZIP check with the bank
+  const [payerName, setPayerName] = useState("");
+  const [paymentZip, setPaymentZip] = useState("");
+  const [squareAvs, setSquareAvs] = useState("");
+  const [nameSource, setNameSource] = useState<"typed" | "payment">("typed");
+  const [drawInstead, setDrawInstead] = useState(false);
+  const es = lang === "es";
   const [clientIP, setClientIP] = useState("");
   const [isCheckingProgress, setIsCheckingProgress] = useState(true);
 
@@ -65,24 +74,7 @@ export default function SignConsentPage({ params }: PageProps) {
   );
   const [isLoadingDetails, setIsLoadingDetails] = useState(!!linkId);
 
-  // ── 30-second review progress (0 → 100) ──────────────────────────────────
-  const REVIEW_SECONDS = 30;
-  const [reviewProgress, setReviewProgress] = useState(0);
-  const reviewReadyRef = useRef(false);
-
-  useEffect(() => {
-    let elapsed = 0;
-    const interval = setInterval(() => {
-      elapsed += 1;
-      const pct = Math.min(100, Math.round((elapsed / REVIEW_SECONDS) * 100));
-      setReviewProgress(pct);
-      if (pct >= 100) {
-        reviewReadyRef.current = true;
-        clearInterval(interval);
-      }
-    }, 1000);
-    return () => clearInterval(interval);
-  }, []);
+  // No forced wait: the time spent on the page is still recorded for the PDF
 
   // Behavioral tracking refs (no re-renders)
   const pageLoadTimeRef = useRef<number>(Date.now());
@@ -147,9 +139,24 @@ export default function SignConsentPage({ params }: PageProps) {
         }
 
         if (data.success && data.linkData) {
-          const { amount: amt, customerEmail, cardLast4: card } = data.linkData;
+          const {
+            amount: amt,
+            customerEmail,
+            cardLast4: card,
+            payerName: payer,
+            billingZip: zip,
+            avsStatus,
+          } = data.linkData;
 
-          if (customerEmail) setResolvedEmail(customerEmail);
+          if (customerEmail) {
+            setResolvedEmail(customerEmail);
+            setCardholderEmail((v) => v || customerEmail);
+          }
+          // The name is NOT filled in: about 1 in 5 pay with someone else's card
+          if (payer) setPayerName(payer);
+          if (zip && /^\d{5}$/.test(zip)) setPaymentZip(zip);
+          if (zip && /^\d{5}$/.test(zip)) setBillingZip((v) => v || zip);
+          if (avsStatus) setSquareAvs(avsStatus);
           if (amt) setResolvedAmount((amt / 100).toFixed(2));
           if (card) {
             setResolvedCard(card);
@@ -212,10 +219,10 @@ export default function SignConsentPage({ params }: PageProps) {
   };
 
   useEffect(() => {
-    if (signatureMethod === "draw") {
+    if (drawInstead) {
       setTimeout(initCanvas, 100);
     }
-  }, [signatureMethod]);
+  }, [drawInstead]);
 
   const getCoordinates = (
     e:
@@ -267,7 +274,7 @@ export default function SignConsentPage({ params }: PageProps) {
   const stopDrawing = () => setIsDrawing(false);
 
   const clearSignature = () => {
-    if (signatureMethod === "draw") initCanvas();
+    if (drawInstead) initCanvas();
     else if (signatureMethod === "upload") {
       setUploadedSignature("");
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -317,7 +324,7 @@ export default function SignConsentPage({ params }: PageProps) {
     }
 
     let signatureDataUrl = "";
-    if (signatureMethod === "draw") {
+    if (drawInstead) {
       const canvas = canvasRef.current;
       if (!canvas) return;
       signatureDataUrl = canvas.toDataURL("image/png");
@@ -331,14 +338,9 @@ export default function SignConsentPage({ params }: PageProps) {
       signatureDataUrl = uploadedSignature;
     }
 
-    // Minimum review time gate
     const timeOnPageSeconds = Math.round(
       (Date.now() - pageLoadTimeRef.current) / 1000,
     );
-    if (timeOnPageSeconds < REVIEW_SECONDS) {
-      alert(t("reviewTimeRequired"));
-      return;
-    }
 
     setIsSubmitting(true);
 
@@ -386,6 +388,19 @@ export default function SignConsentPage({ params }: PageProps) {
       browserFingerprint,
       avsAttested,
       agreedToTerms,
+      // Who paid vs who owns the card (third-party cards), and what Square checked
+      payerName: payerName || null,
+      cardOwnerName: customerName.trim(),
+      cardOwnerDiffersFromPayer:
+        !!payerName &&
+        payerName.trim().toUpperCase() !== customerName.trim().toUpperCase(),
+      nameSource, // "payment" = tapped the name from the payment, "typed" = typed it
+      emailFromPayment:
+        !!resolvedEmail &&
+        cardholderEmail.trim().toLowerCase() === resolvedEmail.toLowerCase(),
+      zipFromPayment: !!paymentZip && billingZip.trim() === paymentZip,
+      squareAvsStatus: squareAvs || null, // e.g. AVS_ACCEPTED = ZIP matched the bank
+      signatureMethod: drawInstead ? "draw" : "type",
     };
 
     try {
@@ -400,7 +415,9 @@ export default function SignConsentPage({ params }: PageProps) {
           phone,
           linkId,
           signatureDataUrl,
-          signatureMethod,
+          signatureMethod: drawInstead ? "draw" : "type",
+          payerName: payerName || null,
+          squareAvsStatus: squareAvs || null,
           language: "en",
           clientIP,
           cardholderEmail: cardholderEmail.trim(),
@@ -493,12 +510,7 @@ export default function SignConsentPage({ params }: PageProps) {
     avsAttested &&
     !!cardholderEmail.trim() &&
     billingZip.length === 5;
-  const reviewDone = reviewProgress >= 100;
-  const canSubmit = formReady && reviewDone && !isSubmitting;
-  const secondsLeft = Math.max(
-    0,
-    REVIEW_SECONDS - Math.round((reviewProgress / 100) * REVIEW_SECONDS),
-  );
+  const canSubmit = formReady && !isSubmitting;
 
   // Loading State
   if (isCheckingProgress) {
@@ -526,7 +538,6 @@ export default function SignConsentPage({ params }: PageProps) {
   // Signed: the same white loading screen as the other steps, so the move to
   // autopay (or the thank-you page) looks like one flow
   if (isSigned) {
-    const es = lang === "es";
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-white">
         <Image
@@ -781,13 +792,18 @@ export default function SignConsentPage({ params }: PageProps) {
             {/* Name Input */}
             <div className="mb-5">
               <label className="block text-xs font-semibold text-gray-600 uppercase tracking-wider mb-2">
-                {t("cardholderFullName")}{" "}
+                {es
+                  ? "Nombre en la tarjeta (dueño de la tarjeta)"
+                  : "Name on the card (card owner)"}{" "}
                 <span style={{ color: "#8B1A3D" }}>*</span>
               </label>
               <input
                 type="text"
                 value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
+                onChange={(e) => {
+                  setCustomerName(e.target.value);
+                  setNameSource("typed");
+                }}
                 placeholder={t("enterFullName")}
                 className={inputClass}
                 style={{ boxShadow: "none" }}
@@ -798,6 +814,26 @@ export default function SignConsentPage({ params }: PageProps) {
                 onBlur={inputBlur}
                 required
               />
+              {payerName &&
+                payerName.trim().toUpperCase() !==
+                  customerName.trim().toUpperCase() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomerName(payerName);
+                      setNameSource("payment");
+                    }}
+                    className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-sm font-medium transition hover:bg-gray-50"
+                    style={{ borderColor: "#1E3A5F", color: "#1E3A5F" }}
+                  >
+                    {es ? "Usar" : "Use"} {payerName}
+                  </button>
+                )}
+              <p className="text-[11px] text-gray-400 mt-1.5 leading-snug">
+                {es
+                  ? "Si pagó con la tarjeta de otra persona, escriba el nombre del dueño de la tarjeta."
+                  : "If you paid with someone else's card, enter the card owner's name."}
+              </p>
             </div>
 
             {/* Cardholder Email + Billing Zip */}
@@ -825,7 +861,13 @@ export default function SignConsentPage({ params }: PageProps) {
                   required
                 />
                 <p className="text-[11px] text-gray-400 mt-1.5 leading-snug">
-                  {t("cardholderEmailHelper")}
+                  {resolvedEmail &&
+                  cardholderEmail.trim().toLowerCase() ===
+                    resolvedEmail.toLowerCase()
+                    ? es
+                      ? "✓ De su pago. Cámbielo si no es correcto."
+                      : "✓ From your payment. Change it if it's not right."
+                    : t("cardholderEmailHelper")}
                 </p>
               </div>
 
@@ -857,7 +899,11 @@ export default function SignConsentPage({ params }: PageProps) {
                   required
                 />
                 <p className="text-[11px] text-gray-400 mt-1.5 leading-snug">
-                  {t("billingZipHelper")}
+                  {paymentZip && billingZip === paymentZip
+                    ? es
+                      ? "✓ De su pago. Cámbielo si no es correcto."
+                      : "✓ From your payment. Change it if it's not right."
+                    : t("billingZipHelper")}
                 </p>
               </div>
             </div>
@@ -876,74 +922,45 @@ export default function SignConsentPage({ params }: PageProps) {
               </p>
             </div>
 
-            {/* Signature Method Selector */}
-            <div className="mb-5">
-              <label className="block text-xs font-semibold text-gray-600 uppercase tracking-wider mb-2">
-                {t("signatureMethod")}{" "}
-                <span style={{ color: "#8B1A3D" }}>*</span>
-              </label>
-              <div className="grid grid-cols-3 gap-2">
-                {[
-                  {
-                    key: "type" as SignatureMethod,
-                    icon: Type,
-                    label: t("type"),
-                  },
-                  {
-                    key: "draw" as SignatureMethod,
-                    icon: Edit3,
-                    label: t("draw"),
-                  },
-                  {
-                    key: "upload" as SignatureMethod,
-                    icon: Upload,
-                    label: t("upload"),
-                  },
-                ].map(({ key, icon: Icon, label }) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setSignatureMethod(key)}
-                    className="flex items-center justify-center gap-2 py-3 px-3 rounded-lg border-2 text-sm font-medium transition-all"
-                    style={
-                      signatureMethod === key
-                        ? {
-                            borderColor: "#1E3A5F",
-                            backgroundColor: "rgba(30,58,95,0.05)",
-                            color: "#1E3A5F",
-                          }
-                        : {
-                            borderColor: "#e5e7eb",
-                            backgroundColor: "white",
-                            color: "#6b7280",
-                          }
-                    }
-                  >
-                    <Icon className="w-4 h-4" />
-                    <span>{label}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Signature Input Area */}
+            {/* Signature: the name above, typed for them (or drawn) */}
             <div className="mb-5">
               <div className="flex items-center justify-between mb-2">
                 <label className="block text-xs font-semibold text-gray-600 uppercase tracking-wider">
                   {t("signature")} <span style={{ color: "#8B1A3D" }}>*</span>
                 </label>
-                {signatureMethod !== "type" && (
+                <div className="flex items-center gap-3">
+                  {drawInstead && (
+                    <button
+                      type="button"
+                      onClick={clearSignature}
+                      className="text-xs font-semibold uppercase tracking-wider"
+                      style={{ color: "#8B1A3D" }}
+                    >
+                      {t("clear")}
+                    </button>
+                  )}
                   <button
-                    onClick={clearSignature}
-                    className="text-xs font-semibold uppercase tracking-wider"
-                    style={{ color: "#8B1A3D" }}
+                    type="button"
+                    onClick={() => {
+                      const draw = !drawInstead;
+                      setDrawInstead(draw);
+                      setSignatureMethod(draw ? "draw" : "type");
+                    }}
+                    className="text-xs font-semibold underline"
+                    style={{ color: "#1E3A5F" }}
                   >
-                    {t("clear")}
+                    {drawInstead
+                      ? es
+                        ? "Escribir en su lugar"
+                        : "Type instead"
+                      : es
+                        ? "Dibujar en su lugar"
+                        : "Draw instead"}
                   </button>
-                )}
+                </div>
               </div>
 
-              {signatureMethod === "type" && (
+              {!drawInstead ? (
                 <div className="py-8 border-2 border-gray-200 rounded-lg bg-white text-center relative">
                   {customerName ? (
                     <p
@@ -957,9 +974,7 @@ export default function SignConsentPage({ params }: PageProps) {
                   )}
                   <div className="absolute bottom-3 left-4 right-4 border-b border-gray-200"></div>
                 </div>
-              )}
-
-              {signatureMethod === "draw" && (
+              ) : (
                 <div className="border-2 border-gray-200 rounded-lg bg-white overflow-hidden relative">
                   <canvas
                     ref={canvasRef}
@@ -979,154 +994,54 @@ export default function SignConsentPage({ params }: PageProps) {
                   </p>
                 </div>
               )}
-
-              {signatureMethod === "upload" && (
-                <div>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/*"
-                    onChange={handleFileUpload}
-                    className="hidden"
-                  />
-                  {!uploadedSignature ? (
-                    <button
-                      onClick={() => fileInputRef.current?.click()}
-                      className="w-full py-10 border-2 border-dashed border-gray-300 rounded-lg hover:border-gray-400 transition-all flex flex-col items-center gap-2 group"
-                    >
-                      <div className="w-12 h-12 rounded-full bg-gray-100 group-hover:bg-gray-200 flex items-center justify-center transition-colors">
-                        <Upload className="w-5 h-5 text-gray-400 group-hover:text-gray-500 transition-colors" />
-                      </div>
-                      <span className="text-sm text-gray-500 group-hover:text-gray-600 font-medium transition-colors">
-                        {t("uploadSignature")}
-                      </span>
-                      <span className="text-xs text-gray-400">
-                        {t("uploadFormats")}
-                      </span>
-                    </button>
-                  ) : (
-                    <div className="py-6 border-2 border-gray-200 rounded-lg bg-white text-center relative">
-                      <Image
-                        src={uploadedSignature}
-                        alt="Uploaded signature"
-                        className="max-h-28 mx-auto"
-                      />
-                      <div className="absolute bottom-3 left-4 right-4 border-b border-gray-200"></div>
-                    </div>
-                  )}
-                </div>
-              )}
+              <p className="text-[11px] text-gray-500 mt-2">
+                {es
+                  ? "El dueño de la tarjeta debe firmar este formulario."
+                  : "The card owner should sign this form."}
+              </p>
             </div>
 
-            {/* AVS Zip Attestation */}
-            <label className="flex items-start gap-3 cursor-pointer mb-4 p-3 rounded-lg border border-gray-200 hover:border-gray-300 transition-all bg-blue-50/30">
-              <input
-                type="checkbox"
-                checked={avsAttested}
-                onChange={(e) => setAvsAttested(e.target.checked)}
-                className="mt-0.5 w-5 h-5 border-gray-300 rounded cursor-pointer"
-                style={{ accentColor: "#1E3A5F" }}
-              />
-              <span className="text-xs text-gray-700 leading-relaxed">
-                {t("avsAttestation")}
-              </span>
-            </label>
-
-            {/* Agreement Checkbox */}
+            {/* One checkbox: the terms and the billing-ZIP statement, word for word */}
             <label className="flex items-start gap-3 cursor-pointer mb-6 p-4 rounded-lg border border-gray-200 hover:border-gray-300 transition-all">
               <input
                 type="checkbox"
-                checked={agreedToTerms}
-                onChange={(e) => setAgreedToTerms(e.target.checked)}
+                checked={agreedToTerms && avsAttested}
+                onChange={(e) => {
+                  setAgreedToTerms(e.target.checked);
+                  setAvsAttested(e.target.checked);
+                }}
                 className="mt-0.5 w-5 h-5 border-gray-300 rounded cursor-pointer"
                 style={{ accentColor: "#1E3A5F" }}
               />
               <span className="text-sm text-gray-700 leading-relaxed">
-                {t("confirmCheckbox")}
+                {t("confirmCheckbox")} {t("avsAttestation")}
               </span>
             </label>
 
-            {/* ── Submit Button: simple left-to-right gradient progress fill ── */}
-            <>
-              <div
-                className="relative w-full rounded-lg overflow-hidden"
-                style={{ height: "56px", backgroundColor: "#e2e8f0" }}
-              >
-                {/* Gradient fill — grows from 0% to 100% width */}
-                {!reviewDone && (
-                  <div
-                    className="absolute left-0 top-0 bottom-0 transition-[width] duration-1000 ease-linear"
-                    style={{
-                      width: `${reviewProgress}%`,
-                      background:
-                        "linear-gradient(135deg, #1E3A5F 0%, #2B4C7E 40%, #6B1D3A 80%, #8B1A3D 100%)",
-                      backgroundSize: "400px 100%",
-                      backgroundRepeat: "no-repeat",
-                    }}
-                  />
-                )}
-
-                {/* Fully filled — same gradient, full width */}
-                {reviewDone && (
-                  <div
-                    className="absolute inset-0"
-                    style={{
-                      background:
-                        "linear-gradient(135deg, #1E3A5F 0%, #2B4C7E 40%, #6B1D3A 80%, #8B1A3D 100%)",
-                      opacity: canSubmit ? 1 : 0.6,
-                    }}
-                  />
-                )}
-
-                <button
-                  onClick={handleSubmit}
-                  disabled={!canSubmit}
-                  className="absolute inset-0 w-full font-semibold text-base flex items-center justify-between px-6"
-                  style={{
-                    cursor: canSubmit ? "pointer" : "not-allowed",
-                    background: "transparent",
-                  }}
-                >
-                  {isSubmitting ? (
-                    <span className="flex items-center gap-2.5 w-full justify-center text-white">
-                      <Loader2 className="w-5 h-5 animate-spin" />
-                      <span>{t("processing")}</span>
-                    </span>
-                  ) : reviewDone ? (
-                    <span className="flex items-center gap-2.5 w-full justify-center text-white">
-                      <FileSignature className="w-5 h-5" />
-                      <span>{t("signAndContinue")}</span>
-                    </span>
-                  ) : (
-                    <>
-                      <span
-                        className="tabular-nums text-sm font-semibold"
-                        style={{
-                          color: reviewProgress > 15 ? "#fff" : "#64748b",
-                        }}
-                      >
-                        {t("signAndContinue")}
-                      </span>
-                      <span
-                        className="tabular-nums text-sm font-bold"
-                        style={{
-                          color: reviewProgress > 85 ? "#fff" : "#64748b",
-                        }}
-                      >
-                        {reviewProgress}%
-                      </span>
-                    </>
-                  )}
-                </button>
-              </div>
-
-              {/* Helper text below button while waiting */}
-              {!reviewDone && (
-                <p className="text-center text-xs text-gray-400 mt-2">
-                  Please review the document above before signing
-                </p>
+            <button
+              onClick={handleSubmit}
+              disabled={!canSubmit}
+              className="w-full rounded-lg font-semibold text-base text-white flex items-center justify-center gap-2.5 transition-opacity"
+              style={{
+                height: "56px",
+                background:
+                  "linear-gradient(135deg, #1E3A5F 0%, #2B4C7E 40%, #6B1D3A 80%, #8B1A3D 100%)",
+                opacity: canSubmit ? 1 : 0.5,
+                cursor: canSubmit ? "pointer" : "not-allowed",
+              }}
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                  <span>{t("processing")}</span>
+                </>
+              ) : (
+                <>
+                  <FileSignature className="w-5 h-5" />
+                  <span>{t("signAndContinue")}</span>
+                </>
               )}
-            </>
+            </button>
           </div>
         </div>
 

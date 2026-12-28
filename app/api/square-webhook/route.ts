@@ -102,6 +102,15 @@ export async function POST(request: Request) {
     
     const customerEmail = payment.buyer_email_address || "";
     const customerPhone = billing?.phone_number || "";
+    // For the consent form: who typed their name at checkout (may not be the
+    // card owner), the card's billing ZIP, and Square's checks with the bank
+    const payerName = `${billing?.first_name || ""} ${billing?.last_name || ""}`.trim();
+    const cardholderName = payment.card_details?.cardholder_name || "";
+    const billingZip = String(billing?.postal_code || payment.card_details?.card?.billing_address?.postal_code || "")
+      .replace(/\D/g, "")
+      .slice(0, 5);
+    const avsStatus = payment.card_details?.avs_status || ""; // AVS_ACCEPTED = ZIP matched
+    const cvvStatus = payment.card_details?.cvv_status || "";
 
     // Get metadata from payment note (stored when creating payment link)
     let language = "en";
@@ -153,6 +162,11 @@ export async function POST(request: Request) {
       customerName,
       customerEmail,
       customerPhone: storedPhone,
+      payerName,
+      cardholderName,
+      billingZip,
+      avsStatus,
+      cvvStatus,
       paymentMethod: paymentMethod,
       language,
       redirectMethod,
