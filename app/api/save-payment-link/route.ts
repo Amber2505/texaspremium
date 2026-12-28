@@ -1,14 +1,10 @@
 // app/api/save-payment-link/route.ts
 import { NextRequest, NextResponse } from "next/server";
-import { MongoClient } from "mongodb";
+import clientPromise from "@/lib/mongodb";
 import crypto from "crypto";
 import { buildItems, type RequestSpec } from "@/lib/documentRequests";
 
-const uri = process.env.MONGODB_URI!;
-
 export async function POST(request: NextRequest) {
-  let client: MongoClient | null = null;
-
   try {
     const body = await request.json();
     const {
@@ -38,8 +34,8 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    client = await MongoClient.connect(uri);
-    const db = client.db("db");
+    // Shared connection (reused between requests) instead of a new one every time
+    const db = (await clientPromise).db("db");
     const collection = db.collection("payment_link_generated");
 
     // ✅ Generate cryptographically random public ID (32-char hex = 128 bits of entropy)
@@ -54,7 +50,11 @@ export async function POST(request: NextRequest) {
       customerPhone,
       paymentMethod,
       language,
-      generatedLink,
+      // Autopay-only: its own checked link (7 PM cutoff), like /pay/ for payments
+      generatedLink:
+        linkType === "autopay-only"
+          ? `https://www.texaspremiumins.com/${language === "es" ? "es" : "en"}/autopay/${publicLinkId}`
+          : generatedLink,
       squareLink: squareLink || null,
       // Square's own ID for the payment link. Lets the server ask Square
       // whether this link's order was actually paid.
@@ -88,9 +88,5 @@ export async function POST(request: NextRequest) {
       { error: "Failed to save link to history" },
       { status: 500 }
     );
-  } finally {
-    if (client) {
-      await client.close();
-    }
   }
 }

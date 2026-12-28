@@ -535,14 +535,21 @@ export default function CreatePaymentLink() {
           setLoading(false);
           return;
         }
-        const autopayDirectLink = `https://www.texaspremiumins.com/${language}/setup-autopay?${paymentMethod}&phone=${customerPhone}&redirect=autopay`;
-        await saveToHistory({
+        // Saved first so the link has its own id: /autopay/{id} checks it
+        // (works until 7 PM Central, can be disabled, used once)
+        const autopayLinkId = await saveToHistory({
           linkType: "autopay-only",
           customerPhone,
           paymentMethod,
           language,
-          generatedLink: autopayDirectLink,
+          generatedLink: "pending", // the server writes the real /autopay/ link
         });
+        if (!autopayLinkId) {
+          setError("Failed to save the autopay link. Please try again.");
+          setLoading(false);
+          return;
+        }
+        const autopayDirectLink = `https://www.texaspremiumins.com/${language}/autopay/${autopayLinkId}`;
         setGeneratedLink(autopayDirectLink);
         setTimeout(
           () =>
@@ -1382,6 +1389,21 @@ export default function CreatePaymentLink() {
                       <p className="text-xs text-blue-800">
                         <strong>ℹ️ Next Steps:</strong> Share this link with
                         your customer.{" "}
+                        {linkType === "autopay-only" && (
+                          <strong>
+                            It works until 7 PM{" "}
+                            {Number(
+                              new Intl.DateTimeFormat("en-US", {
+                                timeZone: "America/Chicago",
+                                hour: "numeric",
+                                hourCycle: "h23",
+                              }).format(new Date()),
+                            ) >= 19
+                              ? "tomorrow"
+                              : "today"}
+                            .{" "}
+                          </strong>
+                        )}
                         {linkType === "autopay-only" ? (
                           <>
                             They will setup{" "}

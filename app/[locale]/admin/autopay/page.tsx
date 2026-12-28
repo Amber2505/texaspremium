@@ -58,6 +58,7 @@ export default function AdminAutopayDashboard() {
   const [showData, setShowData] = useState(false);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [securityCode, setSecurityCode] = useState("");
+  const [verifying, setVerifying] = useState(false);
   const [showCodePrompt, setShowCodePrompt] = useState(false);
   const [pendingCustomer, setPendingCustomer] =
     useState<AutopayCustomer | null>(null);
@@ -73,6 +74,7 @@ export default function AdminAutopayDashboard() {
 
   const intervalRef = useRef<NodeJS.Timeout | null>(null);
   const searchDebounceRef = useRef<NodeJS.Timeout | null>(null);
+  const reqRef = useRef(0); // numbers each list request, newest wins
   // Keep a ref to the search input so we can blur it when modals open
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -112,6 +114,8 @@ export default function AdminAutopayDashboard() {
       refreshCounts = false,
     ) => {
       if (!silent) setLoading(true);
+      // Only the newest request may fill the list (an older, slower one is dropped)
+      const reqId = ++reqRef.current;
       try {
         const skip = size === 0 ? 0 : (page - 1) * size;
         const params = new URLSearchParams({
@@ -122,6 +126,7 @@ export default function AdminAutopayDashboard() {
         });
         const response = await fetch(`/api/autopay/list?${params}`);
         const data = await response.json();
+        if (reqId !== reqRef.current) return;
         setCustomers(data.customers || []);
         setTotalCount(data.total || 0);
         setNewCount(data.newCount || 0);
@@ -155,6 +160,11 @@ export default function AdminAutopayDashboard() {
     [activeTab, currentPage, pageSize, searchQuery],
   );
 
+  // The 15-second refresh always uses the latest fetchCustomers, so it keeps the
+  // search that's in the box (it used to reload with the search from page load = all)
+  const fetchRef = useRef(fetchCustomers);
+  fetchRef.current = fetchCustomers;
+
   // Main polling effect — does NOT depend on showData, so modal state never
   // triggers a re-fetch or loading flash
   useEffect(() => {
@@ -163,7 +173,7 @@ export default function AdminAutopayDashboard() {
     fetchCustomers(false, currentPage, pageSize, true);
 
     intervalRef.current = setInterval(() => {
-      fetchCustomers(true, currentPage, pageSize, false);
+      fetchRef.current(true);
     }, 15000);
 
     return () => {
@@ -225,7 +235,18 @@ export default function AdminAutopayDashboard() {
     openCodePrompt(customer);
   };
 
+  // One click at a time, with "Verifying…" on the button while it works
   const handleCodeSubmit = async () => {
+    if (verifying) return;
+    setVerifying(true);
+    try {
+      await runCodeSubmit();
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const runCodeSubmit = async () => {
     try {
       const res = await fetch("/api/verify-security-code", {
         method: "POST",
@@ -234,7 +255,7 @@ export default function AdminAutopayDashboard() {
       });
       const data = await res.json();
       if (!data.valid) {
-        alert("Invalid security code.");
+        alert(data.error || "Invalid security code.");
         setSecurityCode("");
         return;
       }
@@ -691,7 +712,17 @@ export default function AdminAutopayDashboard() {
                 </div>
                 <div className="p-6 space-y-4">
                   <input
-                    type="password"
+                    // Not type="password": Chrome would treat the search box as the
+                    // "username" and fill it with the saved login (Admin) after Verify
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    name="autopay-view-code"
+                    data-lpignore="true"
+                    data-1p-ignore
+                    style={
+                      { WebkitTextSecurity: "disc" } as React.CSSProperties
+                    }
                     value={securityCode}
                     onChange={(e) =>
                       setSecurityCode(
@@ -713,10 +744,17 @@ export default function AdminAutopayDashboard() {
                     </button>
                     <button
                       onClick={handleCodeSubmit}
-                      disabled={securityCode.length !== 4}
-                      className="flex-1 py-3 bg-slate-900 text-white rounded-xl font-bold hover:bg-black transition disabled:opacity-40"
+                      disabled={securityCode.length !== 4 || verifying}
+                      className="flex-1 py-3 bg-slate-900 text-white rounded-xl font-bold hover:bg-black transition disabled:opacity-40 flex items-center justify-center gap-2"
                     >
-                      Verify
+                      {verifying ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          Verifying…
+                        </>
+                      ) : (
+                        "Verify"
+                      )}
                     </button>
                   </div>
                 </div>

@@ -2,7 +2,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { useSearchParams, useRouter } from "next/navigation";
+import { useSearchParams, useRouter, useParams } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { motion } from "framer-motion";
 import { Lock, ShieldCheck, Landmark, CreditCard, Loader2 } from "lucide-react";
@@ -63,6 +63,9 @@ export default function SetupAutopayContent() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [isCheckingProgress, setIsCheckingProgress] = useState(true); // ✅ NEW
+  // Opened without the link we send (e.g. typed /setup-autopay): no form
+  const [noLink, setNoLink] = useState(false);
+  const isEs = useParams()?.locale === "es";
 
   const hasAutopayCard = searchParams.has("card");
   const hasBankAdded = searchParams.has("bank");
@@ -87,7 +90,27 @@ export default function SetupAutopayContent() {
   // ✅ CHECK IF AUTOPAY IS ALREADY COMPLETE ON PAGE LOAD
   useEffect(() => {
     const checkAutopayStatus = async () => {
-      if (!linkId || redirectTo !== "payment") {
+      if (!linkId) {
+        setNoLink(true);
+        setIsCheckingProgress(false);
+        return;
+      }
+      // "Autopay Setup Only" link: still open? (7 PM cutoff, used, disabled)
+      // If not, the link page explains why.
+      if (redirectTo !== "payment") {
+        try {
+          const r = await fetch(
+            `/api/autopay-link?linkId=${encodeURIComponent(linkId)}`,
+            { cache: "no-store" },
+          );
+          const d = await r.json().catch(() => ({}));
+          if (d.state !== "ok") {
+            window.location.href = `/${d.language || (isEs ? "es" : "en")}/autopay/${linkId}`;
+            return;
+          }
+        } catch {
+          /* the save still checks the link */
+        }
         setIsCheckingProgress(false);
         return;
       }
@@ -120,6 +143,7 @@ export default function SetupAutopayContent() {
     };
 
     checkAutopayStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [linkId, redirectTo, router]);
   const [formData, setFormData] = useState({
     cardholderName: customerName,
@@ -357,6 +381,32 @@ export default function SetupAutopayContent() {
       isSubmittingRef.current = false;
     }
   };
+
+  if (noLink) {
+    return (
+      <div className="min-h-screen bg-gray-50 flex items-center justify-center py-12 px-4 sm:px-6 lg:px-8">
+        <div className="max-w-md w-full bg-white rounded-2xl shadow-xl p-8 text-center">
+          <Lock className="w-12 h-12 text-[#102a56] mx-auto mb-4" />
+          <h2 className="text-xl font-bold text-gray-900 mb-2">
+            {isEs
+              ? "Use el enlace que le enviamos"
+              : "Please use the link we sent you"}
+          </h2>
+          <p className="text-gray-600 text-sm mb-6">
+            {isEs
+              ? "Para configurar el pago automático, abra el enlace que le enviamos por mensaje. Si no lo tiene, comuníquese con nosotros."
+              : "To set up autopay, open the link we texted you. If you don't have it, please contact us."}
+          </p>
+          <a
+            href={`/${isEs ? "es" : "en"}#contact`}
+            className="inline-block px-6 py-3 bg-[#A0103D] text-white rounded-xl font-bold hover:bg-[#800d31] transition"
+          >
+            {isEs ? "Contáctenos" : "Contact us"}
+          </a>
+        </div>
+      </div>
+    );
+  }
 
   // ✅ SHOW LOADING WHILE CHECKING PROGRESS
   if (isCheckingProgress) {

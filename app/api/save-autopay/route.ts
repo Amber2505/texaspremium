@@ -1,7 +1,7 @@
 // api/save-autopay/route.ts
 import { NextResponse } from 'next/server';
 import connectToDatabase from "@/lib/mongodb";
-import { ObjectId } from "mongodb";
+import { autopayLinkState, buildLinkQuery } from "@/lib/autopayLink";
 import { encrypt, validateCardNumber, validateRoutingNumber } from '@/lib/encryption';
 import { sendAutopayNotification } from '@/lib/email';
 import { notifyAdmin } from '@/lib/notifyAdmin';
@@ -31,36 +31,56 @@ export async function POST(request: Request) {
     const db = client_db.db("db");
     const autopayCollection = db.collection("autopay_customers");
 
-    // ── Idempotency: if this payment link already completed autopay, stop here ──
-    // Without this, reopening the link or a slow double-tap saves the card twice.
-    if (linkId) {
-      let linkQuery: any = null;
-      if (/^[a-f0-9]{32}$/i.test(linkId)) {
-        linkQuery = { publicLinkId: linkId };
-      } else if (linkId.length === 24 && ObjectId.isValid(linkId)) {
-        linkQuery = { _id: new ObjectId(linkId) };
-      }
+    // ── Only through a valid link ──
+    // "Autopay Setup Only" links stop working at 7 PM Central; autopay after a
+    // payment needs that payment to have gone through. No link = no save, so
+    // the form can't be used by opening /setup-autopay directly or after 7 PM.
+    const linkQuery = linkId ? buildLinkQuery(String(linkId)) : null;
+    const link = linkQuery
+      ? await db.collection("payment_link_generated").findOne(linkQuery)
+      : null;
+    const linkState = autopayLinkState(link);
+    const es = link?.language === "es";
 
-      if (linkQuery) {
-        const link = await db
-          .collection("payment_link_generated")
-          .findOne(linkQuery);
-
-        if (link?.completedStages?.autopaySetup === true) {
-          console.log(`⏭️ Autopay already completed for linkId ${linkId} — skipping duplicate save`);
-          return NextResponse.json({
-            success: true,
-            alreadyComplete: true,
-            message: "Autopay was already set up for this link.",
-          });
-        }
-      }
+    // Idempotency: reopening the link or a slow double-tap mustn't save the card twice
+    if (linkState === "used") {
+      console.log(`⏭️ Autopay already completed for linkId ${linkId} — skipping duplicate save`);
+      return NextResponse.json({
+        success: true,
+        alreadyComplete: true,
+        message: "Autopay was already set up for this link.",
+      });
+    }
+    if (linkState !== "ok" || !link) {
+      const msg: Record<string, string> = es
+        ? {
+            notfound: "Este formulario necesita el enlace que le enviamos. Comuníquese con nosotros para recibir uno.",
+            disabled: "Este enlace ya no está activo. Comuníquese con nosotros para recibir uno nuevo.",
+            expired: "Este enlace venció a las 7 PM. Comuníquese con nosotros para recibir uno nuevo.",
+            notPaid: "Primero complete su pago con el enlace que le enviamos.",
+          }
+        : {
+            notfound: "This form needs the link we sent you. Please contact us for one.",
+            disabled: "This link is no longer active. Please contact us for a new one.",
+            expired: "This link expired at 7 PM. Please contact us for a new one.",
+            notPaid: "Please finish your payment with the link we sent you first.",
+          };
+      console.warn(`🚫 Autopay save refused (${linkState}) for linkId ${linkId || "(none)"}`);
+      return NextResponse.json(
+        { error: msg[linkState] || msg.notfound, state: linkState },
+        { status: 403 },
+      );
+    }
+    // Autopay-only link: card or bank was picked by the agent
+    if (link.linkType === "autopay-only" && method !== link.paymentMethod) {
+      return NextResponse.json({ error: 'Invalid method' }, { status: 400 });
     }
 
     // Prepare the base record
     let recordToSave: any = {
       customerName: customerName.trim(),
-      customerPhone: customerPhone.replace(/\D/g, ''),
+      // The phone comes from the link, not from the address bar
+      customerPhone: String(link.customerPhone || customerPhone).replace(/\D/g, ''),
       method: method,
       linkId: linkId || null,
       status: 'active',
@@ -112,6 +132,23 @@ export async function POST(request: Request) {
 
     // Insert new record
     const result = await autopayCollection.insertOne(recordToSave);
+
+    // Autopay-only link: used up now (a payment link is marked by update-progress)
+    if (link.linkType === "autopay-only") {
+      const now = new Date().toISOString();
+      await db.collection("payment_link_generated").updateOne(
+        { _id: link._id },
+        {
+          $set: {
+            "completedStages.autopaySetup": true,
+            "timestamps.autopaySetup": now,
+            "timestamps.completed": now,
+            currentStage: "complete",
+            lastUpdated: now,
+          },
+        },
+      );
+    }
 
     // ✅ Send notification email (fire-and-forget — don't fail the request if email fails)
     try {
