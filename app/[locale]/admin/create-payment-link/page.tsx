@@ -66,6 +66,7 @@ interface LinkHistory {
     autopaySetup?: boolean;
   };
   sentReminders?: string[];
+  methodChanges?: { from: string; to: string; at: string }[];
   processedAt?: string;
   processedBy?: string;
   processedConfirmation?: string;
@@ -781,6 +782,47 @@ export default function CreatePaymentLink() {
         ),
       );
       alert("Couldn't update reminder setting.");
+    }
+  };
+
+  // Card <-> bank before the customer has set up autopay. The same link then
+  // opens the other form; payment and consent stay done.
+  const [switchingId, setSwitchingId] = useState<string | null>(null);
+  const switchMethod = async (link: LinkHistory) => {
+    const to = link.paymentMethod === "card" ? "bank" : "card";
+    if (
+      !confirm(
+        `Switch autopay to ${to === "bank" ? "BANK" : "CARD"} for ${formatPhoneDisplay(link.customerPhone)}?\n\nThe customer opens the same link and gets the ${to} form.`,
+      )
+    )
+      return;
+    setSwitchingId(link._id);
+    try {
+      const res = await fetch("/api/update-payment-link", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ linkId: link._id, paymentMethod: to }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Couldn't switch the method");
+      setHistoryLinks((prev) =>
+        prev.map((l) =>
+          l._id === link._id
+            ? {
+                ...l,
+                paymentMethod: to,
+                methodChanges: [
+                  ...(l.methodChanges || []),
+                  { from: l.paymentMethod, to, at: new Date().toISOString() },
+                ],
+              }
+            : l,
+        ),
+      );
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setSwitchingId(null);
     }
   };
 
@@ -1792,7 +1834,37 @@ export default function CreatePaymentLink() {
                                   : link.paymentMethod === "bank"
                                     ? "Bank Autopay"
                                     : "Direct Bill (No Autopay)"}
+                                {!!link.methodChanges?.length && (
+                                  <span className="ml-1 text-[11px] text-gray-400">
+                                    (switched from {link.methodChanges[0].from}{" "}
+                                    on{" "}
+                                    {new Date(
+                                      link.methodChanges[
+                                        link.methodChanges.length - 1
+                                      ].at,
+                                    ).toLocaleDateString("en-US", {
+                                      month: "short",
+                                      day: "numeric",
+                                    })}
+                                    )
+                                  </span>
+                                )}
                               </span>
+                              {(link.paymentMethod === "card" ||
+                                link.paymentMethod === "bank") &&
+                                !link.disabled &&
+                                !link.completedStages?.autopaySetup && (
+                                  <button
+                                    onClick={() => switchMethod(link)}
+                                    disabled={switchingId === link._id}
+                                    className="ml-auto text-xs text-blue-500 hover:text-blue-700 disabled:opacity-50"
+                                    title="The customer opens the same link and gets the other form. Payment and consent stay done."
+                                  >
+                                    {switchingId === link._id
+                                      ? "Switching…"
+                                      : `Switch to ${link.paymentMethod === "card" ? "bank" : "card"}`}
+                                  </button>
+                                )}
                             </div>
                             <div className="flex items-center gap-2">
                               <Globe className="w-4 h-4 text-gray-400" />

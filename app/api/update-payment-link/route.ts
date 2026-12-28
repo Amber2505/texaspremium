@@ -1,8 +1,7 @@
 // app/api/update-payment-link/route.ts
 import { NextRequest, NextResponse } from "next/server";
-import { MongoClient, ObjectId } from "mongodb";
-
-const uri = process.env.MONGODB_URI!;
+import { ObjectId, type Document, type UpdateFilter } from "mongodb";
+import clientPromise from "@/lib/mongodb";
 
 // ✅ Helper: accepts both publicLinkId and legacy ObjectId
 function buildLinkQuery(linkId: string) {
@@ -76,8 +75,6 @@ async function updateSquareDescription(squareLinkId: string, description: string
 }
 
 export async function POST(request: NextRequest) {
-  let client: MongoClient | null = null;
-
   try {
     const body = await request.json();
     const {
@@ -88,6 +85,7 @@ export async function POST(request: NextRequest) {
       squareTransactionId,
       description,
       remindersEnabled,
+      paymentMethod, // switch autopay card <-> bank before autopay is set up
     } = body;
     let existingSquareLinkId: string | null = null;
 
@@ -106,8 +104,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    client = await MongoClient.connect(uri);
-    const db = client.db("db");
+    // Shared connection instead of a new one on every request
+    const db = (await clientPromise).db("db");
     const collection = db.collection("payment_link_generated");
 
     // boolean too — remindersEnabled isn't a string
@@ -120,7 +118,43 @@ export async function POST(request: NextRequest) {
     if (remindersEnabled !== undefined)
       updateFields.remindersEnabled = !!remindersEnabled;
 
+    // Autopay method switch: only card <-> bank, only before autopay is set up.
+    // Payment and consent stay as they are (consent covers the payment itself).
+    let methodChange: { from: string; to: string; at: string } | null = null;
+    if (paymentMethod !== undefined) {
+      if (paymentMethod !== "card" && paymentMethod !== "bank")
+        return NextResponse.json({ error: "Method must be card or bank" }, { status: 400 });
+      const current = await collection.findOne(query, {
+        projection: { paymentMethod: 1, completedStages: 1 },
+      });
+      if (!current)
+        return NextResponse.json({ error: "Link not found" }, { status: 404 });
+      if (current.completedStages?.autopaySetup === true)
+        return NextResponse.json(
+          {
+            error:
+              "Autopay is already set up on this link. Send an Autopay Setup Only link with the new method instead.",
+          },
+          { status: 409 },
+        );
+      if (current.paymentMethod !== "card" && current.paymentMethod !== "bank")
+        return NextResponse.json(
+          { error: "Only card and bank autopay links can be switched" },
+          { status: 400 },
+        );
+      if (current.paymentMethod !== paymentMethod) {
+        updateFields.paymentMethod = paymentMethod;
+        methodChange = {
+          from: current.paymentMethod,
+          to: paymentMethod,
+          at: new Date().toISOString(),
+        };
+      }
+    }
+
     if (Object.keys(updateFields).length === 0) {
+      if (paymentMethod !== undefined)
+        return NextResponse.json({ success: true, message: "Already that method" });
       return NextResponse.json(
         { error: "No fields to update" },
         { status: 400 }
@@ -134,7 +168,13 @@ export async function POST(request: NextRequest) {
       existingSquareLinkId = existing?.squareLinkId || null;
     }
 
-    const result = await collection.updateOne(query, { $set: updateFields });
+    // Kept on the link so the history shows who paid by what, and when it changed
+    const update: Record<string, unknown> = { $set: updateFields };
+    if (methodChange) update.$push = { methodChanges: methodChange };
+    const result = await collection.updateOne(
+      query,
+      update as unknown as UpdateFilter<Document>,
+    );
 
     if (result.matchedCount === 0) {
       return NextResponse.json({ error: "Link not found" }, { status: 404 });
@@ -154,9 +194,5 @@ export async function POST(request: NextRequest) {
       { error: "Failed to update link" },
       { status: 500 }
     );
-  } finally {
-    if (client) {
-      await client.close();
-    }
   }
 }

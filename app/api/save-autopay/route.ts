@@ -71,9 +71,20 @@ export async function POST(request: Request) {
         { status: 403 },
       );
     }
-    // Autopay-only link: card or bank was picked by the agent
-    if (link.linkType === "autopay-only" && method !== link.paymentMethod) {
-      return NextResponse.json({ error: 'Invalid method' }, { status: 400 });
+    // Card or bank is the agent's pick on the link (it can be switched in History)
+    if (
+      (link.paymentMethod === "card" || link.paymentMethod === "bank") &&
+      method !== link.paymentMethod
+    ) {
+      return NextResponse.json(
+        {
+          error: es
+            ? "Su agente cambió el método de pago automático. Abra de nuevo el enlace que le enviamos."
+            : "Your agent changed the autopay method. Please open the link we sent you again.",
+          state: "methodChanged",
+        },
+        { status: 409 },
+      );
     }
 
     // Prepare the base record

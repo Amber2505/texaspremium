@@ -6,6 +6,7 @@ import { useSearchParams, useRouter, useParams } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { motion } from "framer-motion";
 import { Lock, ShieldCheck, Landmark, CreditCard, Loader2 } from "lucide-react";
+import Image from "next/image";
 
 type TabType = "card" | "bank";
 type CardType = "visa" | "mastercard" | "discover" | "amex" | null;
@@ -108,6 +109,12 @@ export default function SetupAutopayContent() {
             window.location.href = `/${d.language || (isEs ? "es" : "en")}/autopay/${linkId}`;
             return;
           }
+          // The agent switched card <-> bank after this page was opened
+          const want = /\?(card|bank)\b/.exec(d.redirectTo || "")?.[1];
+          if (want && !searchParams.has(want)) {
+            window.location.href = d.redirectTo;
+            return;
+          }
         } catch {
           /* the save still checks the link */
         }
@@ -130,6 +137,15 @@ export default function SetupAutopayContent() {
               nextStep,
             );
             router.push(nextUrl);
+            return;
+          }
+          // The agent switched card <-> bank after this page was opened
+          if (
+            (data.paymentMethod === "card" || data.paymentMethod === "bank") &&
+            !searchParams.has(data.paymentMethod) &&
+            nextStep === "autopay"
+          ) {
+            router.replace(nextUrl);
             return;
           }
         }
@@ -408,19 +424,28 @@ export default function SetupAutopayContent() {
     );
   }
 
-  // ✅ SHOW LOADING WHILE CHECKING PROGRESS
+  // Same loading screen as the payment link and consent pages, so moving from
+  // one step to the next looks like one flow
   if (isCheckingProgress) {
     return (
-      <div className="min-h-screen bg-gray-50 flex items-center justify-center py-12 px-4 sm:px-6 lg:px-8">
-        <div className="max-w-md w-full bg-white rounded-2xl shadow-xl p-8 text-center">
-          <Loader2 className="w-16 h-16 animate-spin text-blue-600 mx-auto mb-4" />
-          <h2 className="text-xl font-bold text-gray-900 mb-2">
-            {t("checking") || "Checking progress..."}
-          </h2>
-          <p className="text-gray-600 text-sm">
-            {t("pleaseWait") || "Please wait a moment"}
-          </p>
+      <div className="min-h-screen flex flex-col items-center justify-center bg-white">
+        <Image
+          src="/logo.png"
+          alt="Texas Premium Insurance Services"
+          width={160}
+          height={64}
+          className="mb-8"
+        />
+        <div className="relative w-10 h-10 mb-4">
+          <div className="absolute inset-0 rounded-full border-4 border-gray-200"></div>
+          <div
+            className="absolute inset-0 rounded-full border-4 border-t-transparent animate-spin"
+            style={{ borderColor: "#1E3A5F", borderTopColor: "transparent" }}
+          ></div>
         </div>
+        <p className="text-gray-500 text-sm font-medium">
+          {isEs ? "Abriendo el pago automático…" : "Opening autopay setup…"}
+        </p>
       </div>
     );
   }

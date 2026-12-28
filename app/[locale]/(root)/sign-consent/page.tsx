@@ -423,17 +423,28 @@ export default function SignConsentPage({ params }: PageProps) {
 
       setIsSigned(true);
 
-      setTimeout(() => {
-        if (linkId) {
-          window.location.href = `/${lang}/pay/${linkId}`;
-        } else {
-          if (method === "direct-bill") {
-            window.location.href = `/${lang}/payment-thankyou`;
-          } else {
-            window.location.href = `/${lang}/setup-autopay?${method}&phone=${phone}&redirect=payment&linkId=${linkId}`;
-          }
+      // Straight to the next step (autopay, documents or thank-you) instead of
+      // a 2-second screen and another stop at /pay/
+      let next = "";
+      if (linkId) {
+        try {
+          const r = await fetch(`/api/check-progress?linkId=${linkId}`, {
+            cache: "no-store",
+          });
+          const d = await r.json();
+          if (d.success && d.redirectTo && d.nextStep !== "payment")
+            next = d.redirectTo;
+        } catch {
+          /* fall back to the link below */
         }
-      }, 2000);
+        if (!next) next = `/${lang}/pay/${linkId}`;
+      } else {
+        next =
+          method === "direct-bill"
+            ? `/${lang}/payment-thankyou`
+            : `/${lang}/setup-autopay?${method}&phone=${phone}&redirect=payment&linkId=${linkId}`;
+      }
+      setTimeout(() => router.push(next), 700);
     } catch (error) {
       console.error("Error:", error);
       alert(t("errorProcessing"));
@@ -512,33 +523,42 @@ export default function SignConsentPage({ params }: PageProps) {
     );
   }
 
-  // Success State
+  // Signed: the same white loading screen as the other steps, so the move to
+  // autopay (or the thank-you page) looks like one flow
   if (isSigned) {
+    const es = lang === "es";
     return (
-      <div
-        className="min-h-screen flex items-center justify-center"
-        style={{
-          background:
-            "linear-gradient(135deg, #1E3A5F 0%, #2B4C7E 50%, #8B1A3D 100%)",
-        }}
-      >
-        <div className="text-center max-w-sm mx-auto px-6">
-          <div className="w-20 h-20 rounded-full bg-white/10 backdrop-blur flex items-center justify-center mx-auto mb-6 border border-white/20">
-            <CheckCircle className="w-10 h-10 text-emerald-400" />
-          </div>
-          <h2 className="text-2xl font-bold text-white mb-3 tracking-tight">
-            {t("successTitle")}
-          </h2>
-          <p className="text-white/70 mb-2 text-sm leading-relaxed">
-            {t("successEmailSent")}
-          </p>
-          <p className="text-white/70 text-sm mb-8">
-            {method === "direct-bill"
-              ? t("redirecting")
-              : t("redirectingAutopay")}
-          </p>
-          <div className="w-8 h-8 rounded-full border-4 border-white/20 border-t-white animate-spin mx-auto"></div>
+      <div className="min-h-screen flex flex-col items-center justify-center bg-white">
+        <Image
+          src="/logo.png"
+          alt="Texas Premium Insurance Services"
+          width={160}
+          height={64}
+          className="mb-8"
+        />
+        <div className="flex items-center gap-2 mb-4 text-emerald-600">
+          <CheckCircle className="w-5 h-5" />
+          <span className="text-sm font-semibold">
+            {es ? "Autorización firmada" : "Authorization signed"}
+          </span>
         </div>
+        <div className="relative w-10 h-10 mb-4">
+          <div className="absolute inset-0 rounded-full border-4 border-gray-200"></div>
+          <div
+            className="absolute inset-0 rounded-full border-4 border-t-transparent animate-spin"
+            style={{ borderColor: "#1E3A5F", borderTopColor: "transparent" }}
+          ></div>
+        </div>
+        <p className="text-gray-500 text-sm font-medium">
+          {es
+            ? "Llevándole al siguiente paso…"
+            : "Taking you to the next step…"}
+        </p>
+        <p className="text-gray-400 text-xs mt-2">
+          {es
+            ? "Le enviamos una copia por correo electrónico."
+            : "We emailed you a copy."}
+        </p>
       </div>
     );
   }
