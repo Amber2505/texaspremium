@@ -24,12 +24,21 @@ const BUSY_MSG = "RingCentral is busy (rate limit). Try again in a minute.";
 const isRateLimited = (e: any) =>
   e?.response?.status === 429 || /rate exceeded/i.test(String(e?.message));
 
-// One login per server instance, reused by every send. A fresh login per
-// send burns RingCentral's strict login limit, and then every send fails.
-let platformPromise: Promise<ReturnType<SDK["platform"]>> | null = null;
+// RingCentral's session ran out or was replaced by another login
+const isAuthError = (e: any) =>
+  e?.response?.status === 401 ||
+  /refresh token|access token|invalid_grant|unauthori[sz]ed|token.*expired/i.test(String(e?.message));
 
-async function getRingCentralClient(retried = false): Promise<ReturnType<SDK["platform"]>> {
-  if (!platformPromise) {
+// One login per server instance, reused by every send, renewed before
+// RingCentral's 1-hour token runs out. We never rely on the refresh token:
+// it goes missing whenever Railway logs in, and then every send failed.
+type RCPlatform = ReturnType<SDK["platform"]>;
+let platformPromise: Promise<RCPlatform> | null = null;
+let platformLoggedInAt = 0;
+const SESSION_MAX_MS = 45 * 60 * 1000;
+
+async function getRingCentralClient(): Promise<RCPlatform> {
+  if (!platformPromise || Date.now() - platformLoggedInAt > SESSION_MAX_MS) {
     const p = (async () => {
       const rcsdk = new SDK({
         server: RINGCENTRAL_SERVER,
@@ -41,18 +50,15 @@ async function getRingCentralClient(retried = false): Promise<ReturnType<SDK["pl
       return platform;
     })();
     platformPromise = p;
+    platformLoggedInAt = Date.now();
     p.catch(() => {
       if (platformPromise === p) platformPromise = null;
     });
   }
   try {
-    const platform = await platformPromise;
-    await platform.ensureLoggedIn(); // refreshes the token if it expired
-    return platform;
+    return await platformPromise;
   } catch (e: any) {
-    platformPromise = null;
     if (isRateLimited(e)) throw new Error(BUSY_MSG);
-    if (!retried) return getRingCentralClient(true); // bad session: one fresh login
     console.error("RingCentral authentication failed:", e);
     throw new Error("Failed to authenticate with RingCentral");
   }
@@ -207,8 +213,8 @@ export async function POST(request: NextRequest) {
     console.log(`📊 Group message: ${isGroup ? 'YES' : 'NO'} (${formattedPhones.length} recipients)`);
 
     // Prepare attachments for RingCentral
-    const platform = await getRingCentralClient();
-    const formData = new FormData();
+    // Files for RingCentral, kept so the form can be rebuilt for a retry
+    const rcFiles: { buffer: Buffer; filename: string; contentType: string }[] = [];
     
     // Add request metadata - object format (RingCentral SDK standard)
     const body: RingCentralMessageBody = {
@@ -224,10 +230,15 @@ export async function POST(request: NextRequest) {
     
     // Create Buffer from JSON string
     const jsonBuffer = Buffer.from(JSON.stringify(body), 'utf8');
-    formData.append('json', jsonBuffer, {
-      filename: 'request.json',
-      contentType: 'application/json'
-    });
+    // A form is a stream that can only be sent once — build a fresh one per try
+    const buildForm = () => {
+      const f = new FormData();
+      f.append('json', jsonBuffer, { filename: 'request.json', contentType: 'application/json' });
+      for (const a of rcFiles) {
+        f.append('attachment', a.buffer, { filename: a.filename, contentType: a.contentType });
+      }
+      return f;
+    };
     
     console.log(`📦 FormData metadata:`);
     console.log(`  Field: json (as Buffer with contentType)`);
@@ -258,10 +269,7 @@ export async function POST(request: NextRequest) {
         console.log(`  Size: ${buffer.length} bytes`);
         
         // Add attachment to FormData
-        formData.append('attachment', buffer, {
-          filename: file.name,
-          contentType: file.type
-        });
+        rcFiles.push({ buffer, filename: file.name, contentType: file.type });
         
         uploadedAttachments.push({
           id: Date.now().toString() + Math.random().toString(36).substring(7),
@@ -280,7 +288,6 @@ export async function POST(request: NextRequest) {
 
     // Send via RingCentral
     console.log(`🚀 Sending to RingCentral with ${uploadedAttachments.length} attachments...`);
-    console.log(`📡 FormData headers:`, formData.getHeaders());
     
     let result: RingCentralResponse;
     try {
@@ -289,7 +296,16 @@ export async function POST(request: NextRequest) {
       console.log(`🎯 Using endpoint: ${endpoint}`);
       
       // Send FormData - SDK will handle headers automatically
-      const response = await platform.post(endpoint, formData);
+      let response;
+      try {
+        response = await (await getRingCentralClient()).post(endpoint, buildForm());
+      } catch (firstError: any) {
+        if (!isAuthError(firstError)) throw firstError;
+        // Rejected before sending: log in fresh and send once more
+        console.warn("♻️ RingCentral session expired — logging in again and retrying");
+        platformPromise = null;
+        response = await (await getRingCentralClient()).post(endpoint, buildForm());
+      }
       result = await response.json() as RingCentralResponse;
       
       console.log("✅ Message sent successfully:", result.id);
