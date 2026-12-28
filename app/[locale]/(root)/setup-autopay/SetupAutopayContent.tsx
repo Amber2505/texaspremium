@@ -145,7 +145,8 @@ export default function SetupAutopayContent() {
             !searchParams.has(data.paymentMethod) &&
             nextStep === "autopay"
           ) {
-            router.replace(nextUrl);
+            // A full load: same page with a new method, so it has to start fresh
+            window.location.replace(nextUrl);
             return;
           }
         }
