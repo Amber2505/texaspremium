@@ -4958,6 +4958,21 @@ export default function MessageStoredPage() {
                                         className="w-full min-w-[280px]"
                                       />
                                     ))}
+                                  {(msg as any).transcription ? (
+                                    <div className="rounded-lg bg-purple-50 border border-purple-100 px-3 py-2 max-w-md">
+                                      <p className="text-[10px] font-semibold uppercase tracking-wide text-purple-500 mb-0.5">
+                                        What they said
+                                      </p>
+                                      <p className="text-sm text-gray-800 whitespace-pre-wrap">
+                                        {(msg as any).transcription}
+                                      </p>
+                                    </div>
+                                  ) : (msg as any).transcriptionStatus ===
+                                    "pending" ? (
+                                    <p className="text-xs italic text-gray-400">
+                                      Transcribing…
+                                    </p>
+                                  ) : null}
                                 </div>
                               )}
                               {msg.type === "AnsweredCall" && (

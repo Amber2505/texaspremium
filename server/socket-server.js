@@ -1530,7 +1530,12 @@ async function syncRingCentralMessages() {
         // Message already exists somewhere
         const existingMsgData = existingMsg.messages?.[0];
         const hasAzureUrls = existingMsgData?.attachments?.some(a => a.azureUrl);
-        const rcHasAttachments = msg.attachments?.length > 0;
+        // Every inbound SMS carries a text/plain part holding its own body, so
+        // this used to be true for every text and each saved message was
+        // re-fetched from RingCentral on every sync. Only real media counts.
+        const rcHasAttachments = (msg.attachments || []).some(
+          a => a.contentType && (!a.contentType.startsWith('text/') || /vcard/i.test(a.contentType)),
+        );
 
         // ✅ NEW: Check if read status changed
         const needsReadStatusUpdate = existingMsgData &&
@@ -2134,6 +2139,19 @@ async function recountUnread(conversationId) {
   io.to('sms-admins').emit('readStatusChanged', { conversationId, unreadCount });
 }
 
+// The voicemail a caller left, linked from the call-log record or one of its
+// legs. Missing when they hung up at the greeting.
+function findVoicemailUri(call) {
+  for (const c of call._siblings || [call]) {
+    if (/voicemail/i.test(c.message?.type || '') && c.message?.uri) return c.message.uri;
+    for (const leg of c.legs || []) {
+      if (/voicemail/i.test(leg.message?.type || '') && leg.message?.uri) return leg.message.uri;
+    }
+  }
+  return null;
+}
+const pendingVoicemailUris = new Map(); // uri → first seen (ms)
+
 async function syncMissedCalls(platform) {
   if (!conversationsCollection) return;
 
@@ -2182,6 +2200,14 @@ async function syncMissedCalls(platform) {
 
       const callerPhone = customerPhone;
       const conversationId = customerPhone;
+
+      // A voicemail the caller actually left is linked from the call log,
+      // even when it sits in another extension's mailbox. Queue it for
+      // syncVoicemails (no extra API call here).
+      const vmUri = !isOutboundCall ? findVoicemailUri(call) : null;
+      if (vmUri && !pendingVoicemailUris.has(vmUri)) {
+        pendingVoicemailUris.set(vmUri, Date.parse(call.startTime) || Date.now());
+      }
 
       const sessionId = call.telephonySessionId || null;
       let existingCall = await conversationsCollection.findOne(
@@ -2372,6 +2398,202 @@ async function syncMissedCalls(platform) {
 // Call Log knows a call *went* to voicemail; only Message Store has the
 // recording. One extra API call per cycle, plus a download per new voicemail.
 // ================================================
+// Voicemail-to-text: RingCentral's own text when it has it (free), OpenAI
+// when it doesn't. Statuses we store: pending → done | none.
+const VM_PENDING_MAX_MIN = 30; // stop waiting on RingCentral after this
+
+async function transcribeWithOpenAI(audioUrl, contentType) {
+  if (!process.env.OPENAI_API_KEY || !audioUrl) return null;
+  try {
+    const audio = await fetch(audioUrl);
+    if (!audio.ok) return null;
+    const buf = Buffer.from(await audio.arrayBuffer());
+    const ext = /wav/i.test(contentType || '') ? 'wav' : /mp4|m4a/i.test(contentType || '') ? 'm4a' : 'mp3';
+    const form = new globalThis.FormData();
+    form.append('file', new Blob([buf], { type: contentType || 'audio/mpeg' }), `voicemail.${ext}`);
+    form.append('model', process.env.VM_TRANSCRIBE_MODEL || 'gpt-4o-mini-transcribe');
+    const r = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+      body: form,
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      console.error(`   ❌ Voicemail transcription (OpenAI): HTTP ${r.status} ${d.error?.message || ''}`);
+      return null;
+    }
+    return (d.text || '').trim() || null;
+  } catch (e) {
+    console.error(`   ❌ Voicemail transcription (OpenAI): ${e.message}`);
+    return null;
+  }
+}
+
+async function readVoicemailTranscript(vm, authToken, audioUrl, audioType) {
+  const rcStatus = vm.vmTranscriptionStatus || '';
+
+  if (/^Completed/i.test(rcStatus)) {
+    const att = (vm.attachments || []).find(
+      a => a.uri && (a.type === 'AudioTranscription' || a.contentType?.startsWith('text/')),
+    );
+    if (att) {
+      try {
+        const r = await fetch(att.uri, { headers: { Authorization: `Bearer ${authToken}` } });
+        if (r.status === 429) return { status: 'pending' };
+        if (r.ok) {
+          const text = (await r.text()).trim();
+          if (text) return { status: 'done', text, source: 'ringcentral' };
+        }
+      } catch (e) {
+        console.log(`   ⚠️ Voicemail transcript fetch failed: ${e.message}`);
+      }
+    }
+  }
+
+  // RingCentral is still working on it — check again next cycle
+  const ageMin = (Date.now() - Date.parse(vm.creationTime || '')) / 60000;
+  if (/InProgress/i.test(rcStatus) && ageMin < VM_PENDING_MAX_MIN) return { status: 'pending' };
+
+  // RingCentral has no text (off, failed, timed out): OpenAI
+  const text = await transcribeWithOpenAI(audioUrl, audioType);
+  if (text) return { status: 'done', text, source: 'openai' };
+  return { status: 'none', rcStatus };
+}
+
+async function saveVoicemail(vm, authToken) {
+  if (vm.type && !/voicemail/i.test(vm.type)) return false;
+  const vmId = `vm_${vm.id}`;
+  const callerPhone = normalizePhone(vm.from?.phoneNumber || '');
+  if (!callerPhone) return false;
+
+  const existing = await conversationsCollection.findOne(
+    { 'messages.id': vmId },
+    { projection: { conversationId: 1, 'messages.$': 1 } },
+  );
+  const stored = existing?.messages?.[0];
+
+  // Already saved: only work on ones still waiting for text
+  if (stored) {
+    const waiting =
+      stored.transcriptionStatus === 'pending' ||
+      (stored.transcriptionStatus === undefined && !stored.transcription);
+    if (!waiting) return false;
+
+    // Saved before this change with RingCentral's text in subject
+    let t;
+    if (stored.transcriptionStatus === undefined && stored.subject) {
+      t = { status: 'done', text: stored.subject, source: 'ringcentral' };
+    } else {
+      const audio = (stored.attachments || []).find(a => a.contentType?.startsWith('audio/'));
+      t = await readVoicemailTranscript(vm, authToken, audio?.azureUrl, audio?.contentType);
+    }
+    if (t.status === 'pending') return false;
+
+    await conversationsCollection.updateOne(
+      { 'messages.id': vmId },
+      {
+        $set: {
+          'messages.$.transcription': t.text || '',
+          'messages.$.transcriptionStatus': t.status,
+          'messages.$.transcriptionSource': t.source || null,
+          ...(t.text ? { 'messages.$.subject': t.text } : {}),
+        },
+      },
+    );
+    const convId = existing.conversationId || callerPhone;
+    io.to(`conversation:${convId}`).emit('conversationSaved', { conversationId: convId });
+    io.to('sms-admins').emit('conversationSaved', { conversationId: convId });
+    console.log(
+      `📝 Voicemail ${vmId}: ${t.text ? `text from ${t.source}` : `no text (RingCentral: ${t.rcStatus || 'none'})`}`,
+    );
+    return false;
+  }
+
+  // New voicemail: audio → Azure so the browser can play it without an RC token
+  const conversationId = callerPhone;
+  const attachments = [];
+  for (const att of (vm.attachments || [])) {
+    if (!att.uri || !att.contentType?.startsWith('audio/')) continue;
+    const ext = /wav/i.test(att.contentType) ? 'wav' : att.contentType.split('/')[1] || 'mp3';
+    const azureUrl = await downloadAndUploadAttachment(
+      att.uri, `${vmId}_${att.id}.${ext}`, att.contentType, authToken,
+    );
+    if (azureUrl) {
+      attachments.push({
+        id: att.id?.toString(),
+        uri: att.uri,
+        type: att.type,
+        contentType: att.contentType,
+        azureUrl,
+        filename: `voicemail.${ext}`,
+      });
+    }
+  }
+
+  const audio = attachments[0];
+  const t = await readVoicemailTranscript(vm, authToken, audio?.azureUrl, audio?.contentType);
+  const transcript = t.text || '';
+
+  const messageObj = {
+    id: vmId,
+    direction: 'Inbound',
+    type: 'Voicemail',
+    subject: transcript,
+    creationTime: vm.creationTime,
+    lastModifiedTime: vm.lastModifiedTime || vm.creationTime,
+    readStatus: 'Unread',
+    messageStatus: 'Received',
+    from: { phoneNumber: callerPhone },
+    to: [{ phoneNumber: MY_PHONE_NUMBER }],
+    attachments,
+    callDuration: vm.vmDuration || vm.duration || audio?.vmDuration || 0,
+    isVoicemail: true,
+    transcription: transcript,
+    transcriptionStatus: t.status,
+    transcriptionSource: t.source || null,
+  };
+
+  await conversationsCollection.updateOne(
+    { conversationId },
+    {
+      $push: { messages: { $each: [messageObj], $sort: { creationTime: 1 } } },
+      $set: {
+        conversationId,
+        phoneNumber: callerPhone,
+        participants: [callerPhone],
+        isGroup: false,
+        lastMessageTime: vm.creationTime,
+      },
+      $inc: { unreadCount: 1 },
+    },
+    { upsert: true },
+  );
+
+  const payload = {
+    conversationId,
+    phoneNumber: callerPhone,
+    messageId: vmId,
+    timestamp: vm.creationTime,
+    subject: transcript || '📼 Voicemail',
+    direction: 'Inbound',
+    type: 'Voicemail',
+  };
+  io.to(`conversation:${conversationId}`).emit('newRingCentralMessage', payload);
+  io.to('sms-admins').emit('newRingCentralMessage', payload);
+  pushAdminNotification({
+    section: 'messages',
+    title: `Voicemail from ${callerPhone}`,
+    body: transcript.slice(0, 60) || 'New voicemail',
+    eventId: `vm-${vmId}`,
+  });
+
+  console.log(
+    `📼 Voicemail from ${callerPhone} — text: ${t.status === 'done' ? t.source : t.status}` +
+      ` (RingCentral: ${vm.vmTranscriptionStatus || 'none'})`,
+  );
+  return true;
+}
+
 async function syncVoicemails(platform) {
   if (!conversationsCollection) return { synced: 0 };
 
@@ -2381,129 +2603,68 @@ async function syncVoicemails(platform) {
     const authToken = authData?.access_token;
     if (!authToken) return { synced: 0 };
 
+    // 1) This extension's own mailbox
     const dateFrom = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-
     const response = await platform.get('/restapi/v1.0/account/~/extension/~/message-store', {
       messageType: 'VoiceMail',
       direction: 'Inbound',
       dateFrom,
       perPage: 50,
     });
+    const records = (await response.json()).records || [];
+    const seen = new Set(records.map(r => String(r.id)));
 
-    const data = await response.json();
-    const voicemails = data.records || [];
-    let synced = 0;
+    // 2) Voicemails the call log points to in other mailboxes (other
+    //    extensions, the company greeting). One request each, only until
+    //    the voicemail is saved with its final text.
+    for (const [uri, firstSeen] of pendingVoicemailUris) {
+      if (Date.now() - firstSeen > 24 * 60 * 60 * 1000) {
+        pendingVoicemailUris.delete(uri);
+        continue;
+      }
+      const id = (uri.match(/message-store\/(\d+)/) || [])[1];
+      if (!id || seen.has(id)) continue;
 
-    for (const vm of voicemails) {
-      const vmId = `vm_${vm.id}`;
-      const callerPhone = normalizePhone(vm.from?.phoneNumber || '');
-      if (!callerPhone) continue;
-
-      const exists = await conversationsCollection.findOne({ 'messages.id': vmId });
-      if (exists) continue;
-
-      const conversationId = callerPhone;
-      const attachments = [];
-      let transcript = '';
-
-      for (const att of (vm.attachments || [])) {
-        if (!att.contentType || !att.uri) continue;
-
-        // Audio → Azure, so the browser can play it without an RC token
-        if (att.contentType.startsWith('audio/')) {
-          const ext = att.contentType.split('/')[1] || 'mp3';
-          const azureUrl = await downloadAndUploadAttachment(
-            att.uri, `${vmId}_${att.id}.${ext}`, att.contentType, authToken,
-          );
-          if (azureUrl) {
-            attachments.push({
-              id: att.id?.toString(),
-              uri: att.uri,
-              type: att.type,
-              contentType: att.contentType,
-              azureUrl,
-              filename: `voicemail.${ext}`,
-            });
-          }
-          continue;
-        }
-
-        // Transcription, when the account has it enabled
-        if (att.contentType.startsWith('text/')) {
-          try {
-            const r = await fetch(att.uri, { headers: { Authorization: `Bearer ${authToken}` } });
-            if (r.ok) transcript = (await r.text()).trim();
-          } catch (e) {
-            console.log(`   ⚠️ Voicemail transcript fetch failed: ${e.message}`);
-          }
-        }
+      const finished = await conversationsCollection.findOne(
+        { messages: { $elemMatch: { id: `vm_${id}`, transcriptionStatus: { $in: ['done', 'none'] } } } },
+        { projection: { _id: 1 } },
+      );
+      if (finished) {
+        pendingVoicemailUris.delete(uri);
+        continue;
       }
 
-      const messageObj = {
-        id: vmId,
-        direction: 'Inbound',
-        type: 'Voicemail',
-        subject: transcript,
-        creationTime: vm.creationTime,
-        lastModifiedTime: vm.lastModifiedTime || vm.creationTime,
-        readStatus: 'Unread',
-        messageStatus: 'Received',
-        from: { phoneNumber: callerPhone },
-        to: [{ phoneNumber: MY_PHONE_NUMBER }],
-        attachments,
-        callDuration: vm.duration || 0,
-        isVoicemail: true,
-      };
+      const r = await fetch(uri, { headers: { Authorization: `Bearer ${authToken}` } });
+      if (r.status === 429) {
+        rateLimitedUntil = Date.now() + 60000;
+        console.log('🚫 Rate limited on voicemail fetch');
+        break;
+      }
+      if (r.status === 403 || r.status === 404) {
+        console.log(
+          `   ⚠️ Can't open voicemail ${id} (HTTP ${r.status})` +
+            (r.status === 403 ? ' — the JWT user needs permission to read other mailboxes' : ''),
+        );
+        pendingVoicemailUris.delete(uri);
+        continue;
+      }
+      if (!r.ok) continue;
+      records.push(await r.json());
+      seen.add(id);
+    }
 
-      await conversationsCollection.updateOne(
-        { conversationId },
-        {
-          $push: { messages: { $each: [messageObj], $sort: { creationTime: 1 } } },
-          $set: {
-            conversationId,
-            phoneNumber: callerPhone,
-            participants: [callerPhone],
-            isGroup: false,
-            lastMessageTime: vm.creationTime,
-          },
-          $inc: { unreadCount: 1 },
-        },
-        { upsert: true },
-      );
-
-      io.to(`conversation:${conversationId}`).emit('newRingCentralMessage', {
-        conversationId,
-        phoneNumber: callerPhone,
-        messageId: vmId,
-        timestamp: vm.creationTime,
-        subject: transcript || '📼 Voicemail',
-        direction: 'Inbound',
-        type: 'Voicemail',
-      });
-      io.to('sms-admins').emit('newRingCentralMessage', {
-        conversationId,
-        phoneNumber: callerPhone,
-        messageId: vmId,
-        timestamp: vm.creationTime,
-        subject: transcript || '📼 Voicemail',
-        direction: 'Inbound',
-        type: 'Voicemail',
-      });
-      pushAdminNotification({
-        section: 'messages',
-        title: `Voicemail from ${callerPhone}`,
-        body: transcript.slice(0, 60) || 'New voicemail',
-        eventId: `vm-${vmId}`,
-      });
-
-      synced++;
-      console.log(`📼 Voicemail from ${callerPhone} (${vm.duration || 0}s)`);
+    let synced = 0;
+    for (const vm of records) {
+      if (await saveVoicemail(vm, authToken)) synced++;
     }
 
     if (synced > 0) console.log(`✅ Synced ${synced} voicemails`);
     return { synced };
   } catch (error) {
     console.error('❌ Voicemail sync error:', error.message);
+    if (/429|rate limit|rate exceeded|too many requests/i.test(error.message || '')) {
+      rateLimitedUntil = Date.now() + 60000;
+    }
     return { synced: 0 };
   }
 }
