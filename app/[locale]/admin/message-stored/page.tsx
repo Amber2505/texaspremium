@@ -2200,16 +2200,6 @@ export default function MessageStoredPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ messageIds: allInboundIds }),
         });
-
-        // Also trigger a Railway sync to pull any RC read-state changes back down
-        fetch(
-          `${process.env.NEXT_PUBLIC_SOCKET_URL?.replace("wss://", "https://").replace("ws://", "http://")}/trigger-sync`,
-          {
-            method: "POST",
-          },
-        ).catch(() => {
-          /* silent — sync will catch up on next interval */
-        });
       }
 
       setConversations((prev) =>
@@ -2630,7 +2620,10 @@ export default function MessageStoredPage() {
         body: formData,
       });
 
-      if (!res.ok) throw new Error("Send failed");
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || "Send failed");
+      }
 
       // Do NOT revoke here — the optimistic message is still rendering from
       // this blob until the poll swaps in the server copy. Revoking now
@@ -2638,8 +2631,8 @@ export default function MessageStoredPage() {
       // Cleanup happens in mergeMessages when the real message replaces it.
 
       setTimeout(() => messageInputRef.current?.focus(), 100);
-    } catch {
-      alert("Failed to send");
+    } catch (e: any) {
+      alert(`Failed to send: ${e?.message || "unknown error"}`);
       setMessageInput(text);
       setSelectedFiles(filesToSend);
       tempAttachments.forEach((a) => {

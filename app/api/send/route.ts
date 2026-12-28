@@ -20,16 +20,42 @@ function createConversationId(participants: string[]): string {
   return uniqueParticipants.sort().join(',');
 }
 
-async function getRingCentralClient() {
-  const rcsdk = new SDK({
-    server: RINGCENTRAL_SERVER,
-    clientId: process.env.RINGCENTRAL_CLIENT_ID,
-    clientSecret: process.env.RINGCENTRAL_CLIENT_SECRET,
-  });
+const BUSY_MSG = "RingCentral is busy (rate limit). Try again in a minute.";
+const isRateLimited = (e: any) =>
+  e?.response?.status === 429 || /rate exceeded/i.test(String(e?.message));
 
-  const platform = rcsdk.platform();
-  await platform.login({ jwt: process.env.RINGCENTRAL_JWT });
-  return platform;
+// One login per server instance, reused by every send. A fresh login per
+// send burns RingCentral's strict login limit, and then every send fails.
+let platformPromise: Promise<ReturnType<SDK["platform"]>> | null = null;
+
+async function getRingCentralClient(retried = false): Promise<ReturnType<SDK["platform"]>> {
+  if (!platformPromise) {
+    const p = (async () => {
+      const rcsdk = new SDK({
+        server: RINGCENTRAL_SERVER,
+        clientId: process.env.RINGCENTRAL_CLIENT_ID,
+        clientSecret: process.env.RINGCENTRAL_CLIENT_SECRET,
+      });
+      const platform = rcsdk.platform();
+      await platform.login({ jwt: process.env.RINGCENTRAL_JWT });
+      return platform;
+    })();
+    platformPromise = p;
+    p.catch(() => {
+      if (platformPromise === p) platformPromise = null;
+    });
+  }
+  try {
+    const platform = await platformPromise;
+    await platform.ensureLoggedIn(); // refreshes the token if it expired
+    return platform;
+  } catch (e: any) {
+    platformPromise = null;
+    if (isRateLimited(e)) throw new Error(BUSY_MSG);
+    if (!retried) return getRingCentralClient(true); // bad session: one fresh login
+    console.error("RingCentral authentication failed:", e);
+    throw new Error("Failed to authenticate with RingCentral");
+  }
 }
 
 // Type for RingCentral message body
@@ -279,8 +305,12 @@ export async function POST(request: NextRequest) {
       // Try to get detailed error message
       let errorMessage = "Failed to send via RingCentral";
       
-      // Check for 413 error (file too large)
-      if (err.response?.status === 413 || err.message?.includes("413")) {
+      // Session went bad mid-send: the next send logs in fresh
+      if (err.response?.status === 401) platformPromise = null;
+
+      if (isRateLimited(err)) {
+        errorMessage = BUSY_MSG;
+      } else if (err.response?.status === 413 || err.message?.includes("413")) {
         errorMessage = "File is too large. MMS limit is 1.5MB. Please compress the file or choose a smaller one.";
       } else if (err.response) {
         try {

@@ -95,8 +95,8 @@ export default function CreatePaymentLink() {
   const [loading, setLoading] = useState(false);
   const [remindersEnabled, setRemindersEnabled] = useState(true);
   const [customerName, setCustomerName] = useState("");
-  // "Need any documents from the customer?" — No by default (monthly payments)
-  const [needsDocs, setNeedsDocs] = useState(false);
+  // "Need any documents from the customer?" — no default, the agent must pick
+  const [needsDocs, setNeedsDocs] = useState<boolean | null>(null);
   const [docPicker, setDocPicker] = useState<DocPickerValue>(emptyDocPicker);
 
   const handleLanguageChange = async (lang: "en" | "es") => {
@@ -706,7 +706,7 @@ export default function CreatePaymentLink() {
     setLanguage(null);
     setRemindersEnabled(true);
     setCustomerName("");
-    setNeedsDocs(false);
+    setNeedsDocs(null);
     setDocPicker(emptyDocPicker());
     setGeneratedLink("");
     setError("");
@@ -1259,9 +1259,13 @@ export default function CreatePaymentLink() {
                               Need any documents from the customer?
                             </p>
                             <p className="text-xs text-gray-500">
-                              e.g. car photos, license, proof of prior. Leave on
-                              No for monthly payments.
+                              e.g. car photos, license, proof of prior.
                             </p>
+                            {needsDocs === null && (
+                              <p className="text-xs font-semibold text-orange-600 mt-0.5">
+                                Pick Yes or No
+                              </p>
+                            )}
                           </div>
                           <div className="flex gap-1 p-1 bg-gray-100 rounded-lg flex-shrink-0">
                             {[false, true].map((v) => (
@@ -1337,8 +1341,9 @@ export default function CreatePaymentLink() {
                         !paymentMethod ||
                         (linkType === "payment" && descIsOver) ||
                         (linkType === "payment" && !customerName.trim()) ||
+                        (linkType === "payment" && needsDocs === null) ||
                         (linkType === "payment" &&
-                          needsDocs &&
+                          needsDocs === true &&
                           docPickerProblems(docPicker).length > 0)
                       }
                       className="w-full px-6 py-3 bg-gradient-to-r from-red-700 to-blue-800 text-white rounded-lg font-medium hover:opacity-90 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
