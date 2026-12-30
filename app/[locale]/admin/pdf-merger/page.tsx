@@ -747,6 +747,7 @@ export default function PdfMergerPage() {
   const [officeReceipt, setOfficeReceipt] = useState<File | null>(null);
   const [ccReceipts, setCcReceipts] = useState<File[]>([]);
   const [merging, setMerging] = useState(false);
+  const [mergeProgress, setMergeProgress] = useState<number | null>(null);
   const [status, setStatus] = useState<{
     type: "success" | "error";
     message: string;
@@ -1358,6 +1359,7 @@ export default function PdfMergerPage() {
   const handleMerge = async () => {
     if (!canMerge) return;
     setMerging(true);
+    setMergeProgress(0);
     setStatus(null);
     try {
       const { PDFDocument, StandardFonts, rgb } = await import("pdf-lib");
@@ -1763,26 +1765,67 @@ export default function PdfMergerPage() {
           reader.readAsArrayBuffer(file);
         });
 
+      // ── Progress: one step per document, then a spinner while saving ──
+      const plannedTemplates: string[] = hasTemplates
+        ? [
+            ...templates.map((t) => t.key),
+            ...(paymentMethod === "cc"
+              ? ["Recurring CC form"]
+              : paymentMethod === "eft"
+                ? ["EFT form general"]
+                : []),
+            ...(nonOwner ? ["Non owner policy consent form"] : []),
+          ]
+        : [];
+      if (cancelOld === "yes") plannedTemplates.push("Cancellation Request");
+      const totalSteps =
+        plannedTemplates.length +
+        packageDocs.length +
+        (!noReceipt ? 1 + (receiptType === "card" ? ccReceipts.length : 0) : 0);
+      let doneSteps = 0;
+      const step = () => {
+        doneSteps++;
+        setMergeProgress(
+          Math.min(
+            100,
+            Math.round((doneSteps / Math.max(totalSteps, 1)) * 100),
+          ),
+        );
+      };
+      const add = async (bytes: Uint8Array, key?: string) => {
+        await addPdf(bytes, key);
+        step();
+      };
+      const addReceipt = async (bytes: Uint8Array) => {
+        await addOfficeReceipt(bytes);
+        step();
+      };
+      // Download every template at once instead of one after another
+      const prefetched = new Map<string, Promise<Uint8Array>>();
+      for (const k of plannedTemplates) {
+        const p = fetchTemplate(k);
+        p.catch(() => {}); // the real await below reports the error
+        prefetched.set(k, p);
+      }
+      const getTemplate = (k: string) => prefetched.get(k) ?? fetchTemplate(k);
+
       if (!hasTemplates) {
-        for (const d of packageDocs) await addPdf(await readFile(d.file));
+        for (const d of packageDocs) await add(await readFile(d.file));
       } else {
-        await addPdf(await fetchTemplate(templates[0].key), templates[0].key);
-        for (const d of packageDocs) await addPdf(await readFile(d.file));
+        await add(await getTemplate(templates[0].key), templates[0].key);
+        for (const d of packageDocs) await add(await readFile(d.file));
         for (const t of templates.slice(1))
-          await addPdf(await fetchTemplate(t.key), t.key);
+          await add(await getTemplate(t.key), t.key);
         if (paymentMethod === "cc")
-          await addPdf(
-            await fetchTemplate("Recurring CC form"),
+          await add(
+            await getTemplate("Recurring CC form"),
             "Recurring CC form",
           );
         else if (paymentMethod === "eft")
-          await addPdf(
-            await fetchTemplate("EFT form general"),
-            "EFT form general",
-          );
+          await add(await getTemplate("EFT form general"), "EFT form general");
         if (nonOwner)
-          await addPdf(
-            await fetchTemplate("Non owner policy consent form"),
+          await add(
+            await getTemplate("Non owner policy consent form"),
             "Non owner policy consent form",
           );
       }
@@ -1790,7 +1833,7 @@ export default function PdfMergerPage() {
       // Cancellation of the old policy, filled in, just before the receipts
       if (cancelOld === "yes") {
         const first = merged.getPageCount();
-        await addPdf(await fetchTemplate("Cancellation Request"));
+        await add(await getTemplate("Cancellation Request"));
         const page = merged.getPage(first);
         // Shrinks long text to fit its blank
         const write = (
@@ -1815,10 +1858,9 @@ export default function PdfMergerPage() {
       }
 
       if (!noReceipt) {
-        await addOfficeReceipt(await readFile(officeReceipt!));
+        await addReceipt(await readFile(officeReceipt!));
         if (receiptType === "card") {
-          for (const receipt of ccReceipts)
-            await addPdf(await readFile(receipt));
+          for (const receipt of ccReceipts) await add(await readFile(receipt));
         }
       }
 
@@ -1899,6 +1941,7 @@ export default function PdfMergerPage() {
       });
     } finally {
       setMerging(false);
+      setMergeProgress(null);
     }
   };
 
@@ -2112,7 +2155,10 @@ export default function PdfMergerPage() {
               >
                 {merging ? (
                   <>
-                    <Loader2 className="w-4 h-4 animate-spin" /> Merging…
+                    <Loader2 className="w-4 h-4 animate-spin" />{" "}
+                    {mergeProgress !== null && mergeProgress < 100
+                      ? `Merging… ${mergeProgress}%`
+                      : "Finishing…"}
                   </>
                 ) : (
                   <>
@@ -2124,6 +2170,14 @@ export default function PdfMergerPage() {
           </div>
         </div>
 
+        {merging && (
+          <div className="sticky top-14 z-30 h-1 bg-gray-100">
+            <div
+              className={`h-full bg-gradient-to-r from-red-600 to-blue-700 transition-all duration-300 ${mergeProgress === null || mergeProgress >= 100 ? "animate-pulse" : ""}`}
+              style={{ width: `${mergeProgress ?? 0}%` }}
+            />
+          </div>
+        )}
         <div className="max-w-7xl mx-auto px-6 py-8">
           {status && (
             <div
@@ -3444,7 +3498,10 @@ export default function PdfMergerPage() {
               >
                 {merging ? (
                   <>
-                    <Loader2 className="w-4 h-4 animate-spin" /> Merging…
+                    <Loader2 className="w-4 h-4 animate-spin" />{" "}
+                    {mergeProgress !== null && mergeProgress < 100
+                      ? `Merging… ${mergeProgress}%`
+                      : "Finishing…"}
                   </>
                 ) : (
                   <>

@@ -11,6 +11,22 @@ const transporter = nodemailer.createTransport({
   connectionTimeout: 10000, 
 });
 
+// Square's receipt page (view, print, save as PDF) from the webhook payload.
+// Only a real squareup.com link is used.
+function receiptUrlFrom(paymentJson?: string | null): string | null {
+  if (!paymentJson) return null;
+  try {
+    const data = JSON.parse(paymentJson);
+    const payment = data?.data?.object?.payment ?? data?.payment ?? data;
+    const url = payment?.receipt_url;
+    return typeof url === 'string' && /^https:\/\/squareup\.com\/[\w\/\-.?=&]+$/.test(url)
+      ? url
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function sendPaymentNotification(paymentDetails: {
   amount?: string;
   customerName?: string;
@@ -40,14 +56,7 @@ export async function sendPaymentNotification(paymentDetails: {
     hour12: true,
   }) + ' CST';
 
-  const escapedJson = paymentDetails.paymentJson 
-    ? paymentDetails.paymentJson
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#039;')
-    : 'No Data';
+  const receiptUrl = receiptUrlFrom(paymentDetails.paymentJson);
 
   const mailOptions = {
     from: process.env.EMAIL_USER,
@@ -82,10 +91,17 @@ export async function sendPaymentNotification(paymentDetails: {
               <td style="padding: 12px 0; text-align: right; font-size: 13px;">${cstTimestamp}</td>
             </tr>
           </table>
-          <details style="margin-top: 20px;">
-            <summary style="cursor: pointer; color: #A0103D; font-size: 12px;">View Raw Data</summary>
-            <pre style="background: #f4f4f4; padding: 10px; font-size: 10px; border-radius: 5px; overflow-x: auto;">${escapedJson}</pre>
-          </details>
+          ${
+            receiptUrl
+              ? `<div style="margin-top: 24px; text-align: center;">
+                  <a href="${receiptUrl}" target="_blank"
+                     style="display: inline-block; background: #A0103D; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 14px; padding: 12px 28px; border-radius: 8px;">
+                    View / Print Receipt
+                  </a>
+                  <p style="margin: 8px 0 0 0; font-size: 11px; color: #999;">Opens the Square receipt. Print it or save it as a PDF from there.</p>
+                </div>`
+              : `<p style="margin-top: 20px; font-size: 12px; color: #999; text-align: center;">Square receipt link not available</p>`
+          }
         </div>
       </div>
     `,
