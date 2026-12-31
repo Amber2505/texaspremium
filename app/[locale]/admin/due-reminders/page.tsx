@@ -10,15 +10,21 @@ import {
   ExternalLink,
   Send,
   Play,
-  Upload,
 } from "lucide-react";
 import AdminShell from "../_components/AdminShell";
 import CodeGate from "../_components/CodeGate";
 import CarrierTraining from "./CarrierTraining";
 import CloudHelp from "./CloudHelp";
-import BookOfBusiness, { bobRowsFromFile } from "./BookOfBusiness";
 
-type Status = "pending" | "sent" | "would_send" | "skipped" | "review";
+type Status =
+  | "pending"
+  | "sent"
+  | "would_send"
+  | "skipped"
+  | "review"
+  | "matrix" // Matrix check: waiting to open in AgencyMatrix
+  | "ok" // Matrix check: nothing missing
+  | "checked"; // Matrix check: filled from the carrier
 
 interface Check {
   _id: string;
@@ -68,6 +74,8 @@ const isCancelled = (c: Check) =>
   c.facts?.status === "expired" ||
   /\b(cancel+ed|expired)\b/i.test(c.reason || "");
 const isRenewal = (c: Check) => c.kind === "renewal";
+// Matrix check (Eff / Exp / due day) on the day's Transaction Details: never texted
+const isFix = (c: Check) => c.kind === "txfix";
 
 // Renewals have their own tab; cancelled policies have their own tab
 const TABS: { key: string; label: string; match: (c: Check) => boolean }[] = [
@@ -76,26 +84,42 @@ const TABS: { key: string; label: string; match: (c: Check) => boolean }[] = [
     key: "sent",
     label: "Texted",
     match: (c) =>
-      !isRenewal(c) && (c.status === "sent" || c.status === "would_send"),
+      !isRenewal(c) &&
+      !isFix(c) &&
+      (c.status === "sent" || c.status === "would_send"),
   },
   {
     key: "skipped",
     label: "Skipped",
-    match: (c) => !isRenewal(c) && c.status === "skipped" && !isCancelled(c),
+    match: (c) =>
+      !isRenewal(c) && !isFix(c) && c.status === "skipped" && !isCancelled(c),
   },
   {
     key: "cancel",
     label: "Pending cancel",
     match: (c) => c.facts?.status === "pending_cancel",
   },
-  { key: "cancelled", label: "Cancelled", match: isCancelled },
+  {
+    key: "cancelled",
+    label: "Cancelled",
+    match: (c) => !isFix(c) && isCancelled(c),
+  },
   { key: "renewal", label: "Renewal", match: isRenewal },
   {
     key: "pending",
     label: "Not checked yet",
-    match: (c) => !isRenewal(c) && c.status === "pending",
+    match: (c) => !isRenewal(c) && !isFix(c) && c.status === "pending",
   },
+  { key: "fix", label: "Matrix fixes", match: isFix },
 ];
+
+const FIX_LABEL: Record<string, string> = {
+  matrix: "Waiting to open in AgencyMatrix",
+  ok: "✓ AgencyMatrix has Eff, Exp and due day",
+  pending: "Reading the carrier site",
+  checked: "Filled from the carrier site",
+  review: "Needs you",
+};
 
 function chicagoToday() {
   return new Date().toLocaleDateString("en-CA", {
@@ -133,25 +157,6 @@ export default function DueRemindersPage() {
     { host: string; carrier: string; asked_at: string }[]
   >([]);
   const [codes, setCodes] = useState<Record<string, string>>({});
-  const [bobView, setBobView] = useState<{ upload: string } | null>(null);
-
-  // Keep the Book of Business view open across a refresh (?bob=1&upload=… in the address)
-  useEffect(() => {
-    const q = new URLSearchParams(window.location.search);
-    if (q.get("bob")) setBobView({ upload: q.get("upload") || "" });
-  }, []);
-  useEffect(() => {
-    const url = new URL(window.location.href);
-    if (bobView) {
-      url.searchParams.set("bob", "1");
-      if (bobView.upload) url.searchParams.set("upload", bobView.upload);
-      else url.searchParams.delete("upload");
-    } else {
-      url.searchParams.delete("bob");
-      url.searchParams.delete("upload");
-    }
-    window.history.replaceState(null, "", url.toString());
-  }, [bobView]);
 
   useEffect(() => {
     const saved = localStorage.getItem("admin_session");
@@ -262,43 +267,6 @@ export default function DueRemindersPage() {
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't start");
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  // Book of Business: upload AgencyMatrix's report, then show the clean-up cards
-  const uploadBob = async (f?: File | null) => {
-    if (!f) return;
-    setBusyId("bob");
-    setError("");
-    try {
-      const rows = await bobRowsFromFile(f);
-      if (
-        !confirm(
-          `Go through ${rows.length} Book of Business rows? Duplicates are listed for you, ` +
-            "the cloud browser checks each policy on the carrier site after the due-date " +
-            "reminders, and nothing changes in AgencyMatrix until you approve it.",
-        )
-      )
-        return;
-      let by = "";
-      try {
-        by =
-          JSON.parse(localStorage.getItem("admin_session") || "{}").username ||
-          "";
-      } catch {}
-      const res = await fetch("/api/due-reminders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "bob_upload", rows, file: f.name, by }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok)
-        throw new Error(data.detail || data.error || "Couldn't upload");
-      setBobView({ upload: data.upload });
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Couldn't upload");
     } finally {
       setBusyId(null);
     }
@@ -574,307 +542,267 @@ export default function DueRemindersPage() {
                   Run
                 </button>
               )}
-              <label
-                className={`px-3 py-1.5 text-xs font-semibold rounded-lg bg-white border border-gray-200 text-gray-700 hover:bg-gray-50 flex items-center gap-1 cursor-pointer ${busyId === "bob" ? "opacity-50 pointer-events-none" : ""}`}
-                title="Upload AgencyMatrix's Book of Business report (CSV)"
-              >
-                {busyId === "bob" ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Upload className="w-3.5 h-3.5" />
-                )}
-                Book of Business
-                <input
-                  type="file"
-                  accept=".csv,text/csv"
-                  className="hidden"
-                  onChange={(e) => {
-                    uploadBob(e.target.files?.[0]);
-                    e.target.value = "";
-                  }}
-                />
-              </label>
-              <button
-                onClick={() => setBobView(bobView ? null : { upload: "" })}
-                className="px-2 py-1.5 text-xs text-gray-500 hover:text-gray-800"
-              >
-                {bobView ? "Hide clean-up" : "Clean-up list"}
-              </button>
             </div>
 
             <CloudHelp />
 
             <CarrierTraining checks={checks} />
 
-            {bobView ? (
-              <>
-                {error && (
-                  <p className="text-sm text-red-600 bg-red-50 border border-red-100 px-3 py-2 rounded-lg mb-4">
-                    {error}
-                  </p>
-                )}
-                <BookOfBusiness
-                  key={bobView.upload}
-                  uploadId={bobView.upload}
-                  onClose={() => setBobView(null)}
-                />
-              </>
-            ) : (
-              <>
-                <div className="flex gap-1 p-1 bg-gray-100 rounded-lg mb-4">
-                  {TABS.map((t) => (
-                    <button
-                      key={t.key}
-                      onClick={() => setTab(t.key)}
-                      className={`flex-1 py-2 text-xs sm:text-sm font-semibold rounded-md transition ${
-                        tab === t.key
-                          ? "bg-white text-gray-900 shadow-sm"
-                          : "text-gray-500 hover:text-gray-700"
-                      }`}
-                    >
-                      {t.label}{" "}
-                      <span className="text-gray-400 font-normal">
-                        {counts[t.key] || 0}
-                      </span>
-                    </button>
-                  ))}
+            <>
+              <div className="flex gap-1 p-1 bg-gray-100 rounded-lg mb-4">
+                {TABS.map((t) => (
                   <button
-                    onClick={() => setBobView({ upload: "" })}
-                    className="flex-1 py-2 text-xs sm:text-sm font-semibold rounded-md transition text-blue-700 hover:text-blue-900"
+                    key={t.key}
+                    onClick={() => setTab(t.key)}
+                    className={`flex-1 py-2 text-xs sm:text-sm font-semibold rounded-md transition ${
+                      tab === t.key
+                        ? "bg-white text-gray-900 shadow-sm"
+                        : "text-gray-500 hover:text-gray-700"
+                    }`}
                   >
-                    Book of Business
+                    {t.label}{" "}
+                    <span className="text-gray-400 font-normal">
+                      {counts[t.key] || 0}
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              {(counts.review || 0) + (counts.pending || 0) > 0 && (
+                <div className="flex items-center justify-between gap-3 bg-white border border-gray-100 rounded-xl px-4 py-2.5 mb-4 text-sm text-gray-600">
+                  <span>
+                    {(counts.review || 0) + (counts.pending || 0)} open{" "}
+                    {isToday ? "today" : `on ${md(date)}`}. Send them back to
+                    the cloud browser to check again.
+                  </span>
+                  <button
+                    onClick={() => recheck()}
+                    disabled={busyId === "all"}
+                    className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-white hover:bg-slate-900 disabled:opacity-50 flex items-center gap-1"
+                  >
+                    {busyId === "all" ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    Re-check all
                   </button>
                 </div>
+              )}
 
-                {(counts.review || 0) + (counts.pending || 0) > 0 && (
-                  <div className="flex items-center justify-between gap-3 bg-white border border-gray-100 rounded-xl px-4 py-2.5 mb-4 text-sm text-gray-600">
-                    <span>
-                      {(counts.review || 0) + (counts.pending || 0)} open{" "}
-                      {isToday ? "today" : `on ${md(date)}`}. Send them back to
-                      the cloud browser to check again.
-                    </span>
-                    <button
-                      onClick={() => recheck()}
-                      disabled={busyId === "all"}
-                      className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-white hover:bg-slate-900 disabled:opacity-50 flex items-center gap-1"
+              {error && (
+                <p className="text-sm text-red-600 bg-red-50 border border-red-100 px-3 py-2 rounded-lg mb-4">
+                  {error}
+                </p>
+              )}
+
+              {loading && !checks.length ? (
+                <div className="flex justify-center py-16">
+                  <Loader2 className="w-8 h-8 animate-spin text-gray-300" />
+                </div>
+              ) : shown.length === 0 ? (
+                <div className="bg-white border border-gray-100 rounded-2xl py-14 text-center text-sm text-gray-500">
+                  Nothing here.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {shown.map((c) => (
+                    <div
+                      key={c._id}
+                      className="bg-white border border-gray-100 rounded-xl p-4"
                     >
-                      {busyId === "all" ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <RefreshCw className="w-3.5 h-3.5" />
-                      )}
-                      Re-check all
-                    </button>
-                  </div>
-                )}
-
-                {error && (
-                  <p className="text-sm text-red-600 bg-red-50 border border-red-100 px-3 py-2 rounded-lg mb-4">
-                    {error}
-                  </p>
-                )}
-
-                {loading && !checks.length ? (
-                  <div className="flex justify-center py-16">
-                    <Loader2 className="w-8 h-8 animate-spin text-gray-300" />
-                  </div>
-                ) : shown.length === 0 ? (
-                  <div className="bg-white border border-gray-100 rounded-2xl py-14 text-center text-sm text-gray-500">
-                    Nothing here.
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {shown.map((c) => (
-                      <div
-                        key={c._id}
-                        className="bg-white border border-gray-100 rounded-xl p-4"
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="min-w-0">
-                            <p className="font-semibold text-gray-900">
-                              {c.customer}{" "}
-                              <span className="text-sm font-normal text-gray-500">
-                                · {fmtPhone(c.phone)}
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="font-semibold text-gray-900">
+                            {c.customer}{" "}
+                            <span className="text-sm font-normal text-gray-500">
+                              · {fmtPhone(c.phone)}
+                            </span>
+                          </p>
+                          <p className="text-xs text-gray-500 mt-0.5">
+                            {c.kind === "renewal" && (
+                              <b className="text-purple-700">Renewal · </b>
+                            )}
+                            {isFix(c) && (
+                              <b className="text-blue-700">
+                                Matrix check · {FIX_LABEL[c.status] || c.status}{" "}
+                                ·{" "}
+                              </b>
+                            )}
+                            {c.carrier} · {c.policy} ·{" "}
+                            {c.kind === "renewal"
+                              ? "expires"
+                              : isFix(c)
+                                ? "transaction"
+                                : "report due"}{" "}
+                            {md(c.target)}
+                            {c.carrier_due && c.carrier_due !== c.target && (
+                              <span className="text-amber-700">
+                                {" "}
+                                · carrier due {md(c.carrier_due)}
                               </span>
+                            )}
+                            {c.facts?.amount_due != null &&
+                              ` · $${Number(c.facts.amount_due).toFixed(2)}`}
+                            {c.facts?.autopay === true && " · autopay"}
+                            {c.facts?.autopay === false && " · direct bill"}
+                            {c.agent && ` · ${c.agent}`}
+                          </p>
+                          {c.facts?.status === "pending_cancel" && (
+                            <p className="text-xs font-semibold text-red-700 bg-red-50 border border-red-100 rounded-lg px-3 py-1.5 mt-1.5 inline-block">
+                              Pending cancellation
+                              {c.facts.cancel_date
+                                ? ` · cancels ${md(c.facts.cancel_date)}`
+                                : ""}
+                              {c.facts.amount_due != null
+                                ? ` · $${Number(c.facts.amount_due).toFixed(2)} to keep it active`
+                                : ""}
                             </p>
-                            <p className="text-xs text-gray-500 mt-0.5">
-                              {c.kind === "renewal" && (
-                                <b className="text-purple-700">Renewal · </b>
+                          )}
+                          {c.reason && (
+                            <p className="text-sm text-gray-700 mt-1.5">
+                              {c.reason}
+                            </p>
+                          )}
+                          {c.am_update && (
+                            <div className="mt-1.5 text-xs bg-blue-50 border border-blue-100 rounded-lg px-3 py-2 flex flex-wrap items-center gap-2">
+                              <span className="text-blue-900">
+                                <b>AgencyMatrix</b> due day{" "}
+                                {c.am_update.matrix_due_day ?? "?"} → carrier{" "}
+                                <b>{c.am_update.due_day}</b>
+                                {c.am_update.eff && ` · Eff ${c.am_update.eff}`}
+                                {c.am_update.exp && ` · Exp ${c.am_update.exp}`}
+                              </span>
+                              {(c.am_update.status === "proposed" ||
+                                c.am_update.status === "failed") && (
+                                <button
+                                  onClick={() => amUpdate(c)}
+                                  disabled={busyId === c._id}
+                                  className="px-2.5 py-1 font-semibold rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+                                >
+                                  {c.am_update.status === "failed"
+                                    ? "Try again"
+                                    : "Update Matrix"}
+                                </button>
                               )}
-                              {c.carrier} · {c.policy} ·{" "}
-                              {c.kind === "renewal" ? "expires" : "report due"}{" "}
-                              {md(c.target)}
-                              {c.carrier_due && c.carrier_due !== c.target && (
-                                <span className="text-amber-700">
-                                  {" "}
-                                  · carrier due {md(c.carrier_due)}
+                              {(c.am_update.status === "queued" ||
+                                c.am_update.status === "running") && (
+                                <span className="flex items-center gap-1 text-blue-700 font-semibold">
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                  {c.am_update.undo
+                                    ? "Putting back…"
+                                    : "Updating Matrix…"}
                                 </span>
                               )}
-                              {c.facts?.amount_due != null &&
-                                ` · $${Number(c.facts.amount_due).toFixed(2)}`}
-                              {c.facts?.autopay === true && " · autopay"}
-                              {c.facts?.autopay === false && " · direct bill"}
-                              {c.agent && ` · ${c.agent}`}
-                            </p>
-                            {c.facts?.status === "pending_cancel" && (
-                              <p className="text-xs font-semibold text-red-700 bg-red-50 border border-red-100 rounded-lg px-3 py-1.5 mt-1.5 inline-block">
-                                Pending cancellation
-                                {c.facts.cancel_date
-                                  ? ` · cancels ${md(c.facts.cancel_date)}`
-                                  : ""}
-                                {c.facts.amount_due != null
-                                  ? ` · $${Number(c.facts.amount_due).toFixed(2)} to keep it active`
-                                  : ""}
-                              </p>
-                            )}
-                            {c.reason && (
-                              <p className="text-sm text-gray-700 mt-1.5">
-                                {c.reason}
-                              </p>
-                            )}
-                            {c.am_update && (
-                              <div className="mt-1.5 text-xs bg-blue-50 border border-blue-100 rounded-lg px-3 py-2 flex flex-wrap items-center gap-2">
-                                <span className="text-blue-900">
-                                  <b>AgencyMatrix</b> due day{" "}
-                                  {c.am_update.matrix_due_day ?? "?"} → carrier{" "}
-                                  <b>{c.am_update.due_day}</b>
-                                  {c.am_update.eff &&
-                                    ` · Eff ${c.am_update.eff}`}
-                                  {c.am_update.exp &&
-                                    ` · Exp ${c.am_update.exp}`}
-                                </span>
-                                {(c.am_update.status === "proposed" ||
-                                  c.am_update.status === "failed") && (
-                                  <button
-                                    onClick={() => amUpdate(c)}
-                                    disabled={busyId === c._id}
-                                    className="px-2.5 py-1 font-semibold rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
-                                  >
-                                    {c.am_update.status === "failed"
-                                      ? "Try again"
-                                      : "Update Matrix"}
-                                  </button>
-                                )}
-                                {(c.am_update.status === "queued" ||
-                                  c.am_update.status === "running") && (
-                                  <span className="flex items-center gap-1 text-blue-700 font-semibold">
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                    {c.am_update.undo
-                                      ? "Putting back…"
-                                      : "Updating Matrix…"}
+                              {c.am_update.status === "done" && (
+                                <>
+                                  <span className="text-green-700 font-semibold">
+                                    ✓ Updated in Matrix
+                                    {c.am_update.note
+                                      ? ` (${c.am_update.note})`
+                                      : ""}
                                   </span>
-                                )}
-                                {c.am_update.status === "done" && (
-                                  <>
-                                    <span className="text-green-700 font-semibold">
-                                      ✓ Updated in Matrix
-                                      {c.am_update.note
-                                        ? ` (${c.am_update.note})`
-                                        : ""}
-                                    </span>
-                                    {c.am_update.before && (
-                                      <button
-                                        onClick={() => amUpdate(c, true)}
-                                        disabled={busyId === c._id}
-                                        title={`Was due day ${c.am_update.before.due_day}, ${c.am_update.before.eff} – ${c.am_update.before.exp}`}
-                                        className="px-2 py-1 rounded-md text-gray-500 hover:bg-white"
-                                      >
-                                        Put back
-                                      </button>
-                                    )}
-                                  </>
-                                )}
-                                {c.am_update.status === "undone" && (
-                                  <span className="text-gray-600">
-                                    Put back to the old values
-                                  </span>
-                                )}
-                                {c.am_update.status === "failed" &&
-                                  c.am_update.error && (
-                                    <span className="w-full text-red-600">
-                                      {c.am_update.error}
-                                    </span>
+                                  {c.am_update.before && (
+                                    <button
+                                      onClick={() => amUpdate(c, true)}
+                                      disabled={busyId === c._id}
+                                      title={`Was due day ${c.am_update.before.due_day}, ${c.am_update.before.eff} – ${c.am_update.before.exp}`}
+                                      className="px-2 py-1 rounded-md text-gray-500 hover:bg-white"
+                                    >
+                                      Put back
+                                    </button>
                                   )}
-                              </div>
-                            )}
-                            {c.message && (
-                              <p className="text-xs text-gray-500 mt-1.5 bg-gray-50 border border-gray-100 rounded-lg px-3 py-2">
-                                {c.language === "es" && (
-                                  <b className="text-gray-600">ES · </b>
+                                </>
+                              )}
+                              {c.am_update.status === "undone" && (
+                                <span className="text-gray-600">
+                                  Put back to the old values
+                                </span>
+                              )}
+                              {c.am_update.status === "failed" &&
+                                c.am_update.error && (
+                                  <span className="w-full text-red-600">
+                                    {c.am_update.error}
+                                  </span>
                                 )}
-                                {c.message}
-                              </p>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-1.5 flex-shrink-0">
-                            {c.page_url && (
-                              <a
-                                href={c.page_url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="px-2.5 py-1.5 text-xs font-semibold rounded-lg text-gray-600 hover:bg-gray-100 flex items-center gap-1"
-                              >
-                                Carrier page{" "}
-                                <ExternalLink className="w-3 h-3" />
-                              </a>
-                            )}
-                            {c.status === "would_send" && (
+                            </div>
+                          )}
+                          {c.message && (
+                            <p className="text-xs text-gray-500 mt-1.5 bg-gray-50 border border-gray-100 rounded-lg px-3 py-2">
+                              {c.language === "es" && (
+                                <b className="text-gray-600">ES · </b>
+                              )}
+                              {c.message}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                          {c.page_url && (
+                            <a
+                              href={c.page_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2.5 py-1.5 text-xs font-semibold rounded-lg text-gray-600 hover:bg-gray-100 flex items-center gap-1"
+                            >
+                              Carrier page <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                          {c.status === "would_send" && (
+                            <button
+                              onClick={() => sendNow(c)}
+                              disabled={busyId === c._id}
+                              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-green-600 text-white hover:bg-green-700 disabled:opacity-50 flex items-center gap-1"
+                            >
+                              {busyId === c._id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Send className="w-3.5 h-3.5" />
+                              )}
+                              Send text
+                            </button>
+                          )}
+                          {c.status === "sent" && (
+                            <span className="px-2 text-xs font-semibold text-green-700">
+                              ✓ Sent
+                            </span>
+                          )}
+                          {c.status === "review" && (
+                            <>
+                              {busyId === c._id && (
+                                <Loader2 className="w-4 h-4 animate-spin text-gray-400" />
+                              )}
+                              {c.facts?.amount_due != null && !isFix(c) && (
+                                <button
+                                  onClick={() => resolve(c, "send")}
+                                  disabled={busyId === c._id}
+                                  className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-green-50 text-green-700 hover:bg-green-100"
+                                >
+                                  Send text
+                                </button>
+                              )}
                               <button
-                                onClick={() => sendNow(c)}
+                                onClick={() => recheck(c)}
                                 disabled={busyId === c._id}
-                                className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-green-600 text-white hover:bg-green-700 disabled:opacity-50 flex items-center gap-1"
+                                className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
                               >
-                                {busyId === c._id ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                ) : (
-                                  <Send className="w-3.5 h-3.5" />
-                                )}
-                                Send text
+                                Re-check
                               </button>
-                            )}
-                            {c.status === "sent" && (
-                              <span className="px-2 text-xs font-semibold text-green-700">
-                                ✓ Sent
-                              </span>
-                            )}
-                            {c.status === "review" && (
-                              <>
-                                {busyId === c._id && (
-                                  <Loader2 className="w-4 h-4 animate-spin text-gray-400" />
-                                )}
-                                {c.facts?.amount_due != null && (
-                                  <button
-                                    onClick={() => resolve(c, "send")}
-                                    disabled={busyId === c._id}
-                                    className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-green-50 text-green-700 hover:bg-green-100"
-                                  >
-                                    Send text
-                                  </button>
-                                )}
-                                <button
-                                  onClick={() => recheck(c)}
-                                  disabled={busyId === c._id}
-                                  className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
-                                >
-                                  Re-check
-                                </button>
-                                <button
-                                  onClick={() => resolve(c, "skip")}
-                                  disabled={busyId === c._id}
-                                  className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-gray-100 text-gray-600 hover:bg-gray-200"
-                                >
-                                  Skip
-                                </button>
-                              </>
-                            )}
-                          </div>
+                              <button
+                                onClick={() => resolve(c, "skip")}
+                                disabled={busyId === c._id}
+                                className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-gray-100 text-gray-600 hover:bg-gray-200"
+                              >
+                                Skip
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
           </div>
         </div>
       </CodeGate>
