@@ -308,14 +308,16 @@ export default function DocumentsPage() {
         if (openFromLink.current === null) {
           const q = new URLSearchParams(window.location.search);
           openFromLink.current = q.get("open") || "";
+          const list = q.get("list");
+          if (
+            list === "pending" ||
+            list === "uploaded" ||
+            list === "completed"
+          ) {
+            setListStatus(list);
+            setTab("requests");
+          }
           if (openFromLink.current) {
-            const list = q.get("list");
-            if (
-              list === "pending" ||
-              list === "uploaded" ||
-              list === "completed"
-            )
-              setListStatus(list);
             setSearch((q.get("phone") || "").replace(/\D/g, "").slice(-10));
             setTab("requests");
           }
