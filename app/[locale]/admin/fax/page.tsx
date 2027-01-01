@@ -810,12 +810,12 @@ export default function AdminFaxPage() {
                           {att.filename}
                         </span>
                         <span className="text-[10px] text-gray-400 flex-shrink-0">
-                          {att.pageCount} pg
+                          {att.pageCount ? `${att.pageCount} pg` : ""}
                         </span>
                       </div>
                       {att.azureUrl ? (
                         <iframe
-                          src={att.azureUrl}
+                          src={`/api/fax/file?url=${encodeURIComponent(att.azureUrl)}`}
                           className="w-full h-[70vh] bg-gray-50"
                           title={att.filename}
                         />

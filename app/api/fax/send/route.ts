@@ -5,12 +5,45 @@ import connectToDatabase from "@/lib/mongodb";
 import { azureStorage } from "@/lib/services/azureStorage";
 import { SDK } from "@ringcentral/sdk";
 import FormData from "form-data";
+import { PDFDocument } from "pdf-lib";
 
 const RINGCENTRAL_SERVER = "https://platform.ringcentral.com";
 const FAX_NUMBER = process.env.RINGCENTRAL_FAX_NUMBER || "";
 
 // RC rejects oversized sends outright; fail fast with a clear message instead.
 const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
+
+// Scanned files (e.g. "2026113014361098.PDF") often reach us with no type. Stored as
+// octet-stream, the browser downloads them instead of showing them, so go by the extension.
+const TYPE_BY_EXT: Record<string, string> = {
+  pdf: "application/pdf",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+  txt: "text/plain",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+};
+
+function fileType(name: string, type: string) {
+  const ext = (name.split(".").pop() || "").toLowerCase();
+  if (type && type !== "application/octet-stream") return type;
+  return TYPE_BY_EXT[ext] || "application/octet-stream";
+}
+
+// Pages in a PDF (images are 1); 0 when it can't tell (Word files)
+async function countPages(buffer: Buffer, type: string) {
+  if (type.startsWith("image/")) return 1;
+  if (type !== "application/pdf") return 0;
+  try {
+    const pdf = await PDFDocument.load(buffer, { ignoreEncryption: true });
+    return pdf.getPageCount();
+  } catch {
+    return 0;
+  }
+}
 
 // Module-scope cache — a JWT login per send is an extra RC auth call that
 // counts against the same limit the status poller was already exhausting.
@@ -117,15 +150,17 @@ export async function POST(request: NextRequest) {
     }
 
     // Read every file once — we need the bytes for both RC and Azure.
-    const fileBuffers: { name: string; type: string; buffer: Buffer }[] = [];
+    const fileBuffers: { name: string; type: string; buffer: Buffer; pages: number }[] = [];
     let totalBytes = 0;
     for (const file of files) {
       const buffer = Buffer.from(await file.arrayBuffer());
       totalBytes += buffer.length;
+      const type = fileType(file.name, file.type);
       fileBuffers.push({
         name: file.name,
-        type: file.type || "application/octet-stream",
+        type,
         buffer,
+        pages: await countPages(buffer, type),
       });
     }
 
@@ -219,6 +254,7 @@ export async function POST(request: NextRequest) {
       filename: string;
       contentType: string;
       azureUrl: string;
+      pageCount: number;
     }> = [];
 
     for (const f of fileBuffers) {
@@ -233,6 +269,7 @@ export async function POST(request: NextRequest) {
           filename: f.name,
           contentType: f.type,
           azureUrl,
+          pageCount: f.pages,
         });
       } catch (e) {
         console.error(`❌ Azure upload failed for ${f.name}:`, e);
@@ -255,7 +292,9 @@ export async function POST(request: NextRequest) {
       lastModifiedTime: new Date(
         result.lastModifiedTime || Date.now(),
       ).toISOString(),
-      pageCount: result.faxPageCount || 0,
+      // RC usually says 0 while it's still queued; our own count until the sync updates it
+      pageCount:
+        result.faxPageCount || fileBuffers.reduce((n, f) => n + f.pages, 0),
       readStatus: "Read" as const, // we sent it
       coverPageText: coverPageText || null,
       attachments,
