@@ -64,6 +64,10 @@ export default function SignConsentPage({ params }: PageProps) {
   const es = lang === "es";
   const [clientIP, setClientIP] = useState("");
   const [isCheckingProgress, setIsCheckingProgress] = useState(true);
+  // Autopay comes after this form (card/bank links): say so, it's not the end
+  const [autopayNext, setAutopayNext] = useState(
+    method === "card" || method === "bank",
+  );
 
   const [resolvedEmail, setResolvedEmail] = useState(email);
   const [resolvedCard, setResolvedCard] = useState(
@@ -418,7 +422,7 @@ export default function SignConsentPage({ params }: PageProps) {
           signatureMethod: drawInstead ? "draw" : "type",
           payerName: payerName || null,
           squareAvsStatus: squareAvs || null,
-          language: "en",
+          language: es ? "es" : "en", // was always "en": Spanish customers got an English PDF
           clientIP,
           cardholderEmail: cardholderEmail.trim(),
           billingZip: billingZip.trim(),
@@ -451,6 +455,7 @@ export default function SignConsentPage({ params }: PageProps) {
           const d = await r.json();
           if (d.success && d.redirectTo && d.nextStep !== "payment")
             next = d.redirectTo;
+          if (d.success) setAutopayNext(d.nextStep === "autopay");
         } catch {
           /* fall back to the link below */
         }
@@ -461,7 +466,7 @@ export default function SignConsentPage({ params }: PageProps) {
             ? `/${lang}/payment-thankyou`
             : `/${lang}/setup-autopay?${method}&phone=${phone}&redirect=payment&linkId=${linkId}`;
       }
-      setTimeout(() => router.push(next), 700);
+      setTimeout(() => router.push(next), 1200);
     } catch (error) {
       console.error("Error:", error);
       alert(t("errorProcessing"));
@@ -515,7 +520,7 @@ export default function SignConsentPage({ params }: PageProps) {
   // Loading State
   if (isCheckingProgress) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-white">
+      <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-white">
         <Image
           src="/logo.png"
           alt="Texas Premium Insurance Services"
@@ -539,7 +544,7 @@ export default function SignConsentPage({ params }: PageProps) {
   // autopay (or the thank-you page) looks like one flow
   if (isSigned) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-white">
+      <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-white px-6 text-center">
         <Image
           src="/logo.png"
           alt="Texas Premium Insurance Services"
@@ -560,16 +565,26 @@ export default function SignConsentPage({ params }: PageProps) {
             style={{ borderColor: "#1E3A5F", borderTopColor: "transparent" }}
           ></div>
         </div>
-        <p className="text-gray-500 text-sm font-medium">
-          {es
-            ? "Llevándole al siguiente paso…"
-            : "Taking you to the next step…"}
-        </p>
-        <p className="text-gray-400 text-xs mt-2">
-          {es
-            ? "Le enviamos una copia por correo electrónico."
-            : "We emailed you a copy."}
-        </p>
+        {autopayNext ? (
+          <>
+            <p className="text-gray-900 text-base font-bold">
+              {es
+                ? "Último paso: configurar el pago automático"
+                : "Last step: set up autopay"}
+            </p>
+            <p className="text-gray-500 text-sm mt-1">
+              {es
+                ? "Es necesario para terminar. Toma menos de un minuto."
+                : "It's required to finish and takes less than a minute."}
+            </p>
+          </>
+        ) : (
+          <p className="text-gray-500 text-sm font-medium">
+            {es
+              ? "Llevándole al siguiente paso…"
+              : "Taking you to the next step…"}
+          </p>
+        )}
       </div>
     );
   }
@@ -610,6 +625,13 @@ export default function SignConsentPage({ params }: PageProps) {
             <Lock className="w-3 h-3" />
             <span>{t("secureDocument")}</span>
           </div>
+          {(method === "card" || method === "bank") && (
+            <p className="mt-3 text-[11px] font-semibold text-white/80">
+              {es
+                ? "✓ Pago  →  ② Firma  →  ③ Pago automático"
+                : "✓ Pay  →  ② Sign  →  ③ Autopay"}
+            </p>
+          )}
         </div>
       </div>
 

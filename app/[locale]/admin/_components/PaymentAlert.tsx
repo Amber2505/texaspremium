@@ -21,7 +21,16 @@ interface Waiting {
   createdAtTimestamp: number;
   timestamps?: { payment?: string };
   processingAlerts?: { firstSeenOpenAt?: string };
+  paymentMethod?: string;
+  linkType?: string;
+  completedStages?: { consent?: boolean; autopaySetup?: boolean };
 }
+
+// Paid on a card/bank autopay link but the customer stopped before the autopay form
+const autopayMissing = (l: Waiting) =>
+  (l.paymentMethod === "card" || l.paymentMethod === "bank") &&
+  l.linkType !== "autopay-only" &&
+  l.completedStages?.autopaySetup !== true;
 
 interface DocsWaiting {
   id: string;
@@ -226,6 +235,13 @@ export default function PaymentAlert({ activePath }: { activePath: string }) {
                         {l.description && (
                           <p className="text-[11px] text-gray-600 truncate">
                             {l.description}
+                          </p>
+                        )}
+                        {autopayMissing(l) && (
+                          <p className="mt-0.5 text-[10px] font-bold text-red-700">
+                            {l.completedStages?.consent
+                              ? "⚠ Autopay not finished. Call the customer"
+                              : "⚠ Consent and autopay not finished"}
                           </p>
                         )}
                       </div>

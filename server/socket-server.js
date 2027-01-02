@@ -966,6 +966,49 @@ async function runConsentEmailFallback() {
 }
 setInterval(runConsentEmailFallback, 5 * 60 * 1000);
 
+// Paid and signed the consent, but left before the autopay form: one text 10 minutes later
+const AUTOPAY_NUDGE = {
+  en: (url) => `Hi from Texas Premium Insurance Services! You're almost done. Please finish setting up autopay for your policy here: ${url}\nQuestions? (469) 729-5185\nNote: This is an automatic reminder message.`,
+  es: (url) => `¡Hola, le escribimos de Texas Premium Insurance Services! Ya casi termina. Complete la configuración del pago automático de su póliza aquí: ${url}\n¿Preguntas? (469) 729-5185\nNota: Este es un mensaje automático de recordatorio.`,
+};
+
+async function processAutopayNudges() {
+  if (!paymentLinksCollection) return;
+  const h = getCSTTimeDecimal(new Date());
+  if (h < 8 || h >= 21) return; // evenings: waits until 8 AM (still within 24 h)
+  try {
+    const consents = mongoClient.db('db').collection('consent_audit_log');
+    const now = Date.now();
+    const waiting = await consents
+      .find(
+        {
+          emailHeldForAutopay: true,
+          autopayNudgeAt: null,
+          createdAt: { $lte: new Date(now - 10 * 60 * 1000), $gte: new Date(now - 24 * 60 * 60 * 1000) },
+        },
+        { projection: { linkId: 1 } },
+      )
+      .limit(20)
+      .toArray();
+    for (const c of waiting) {
+      // Claim it first, so it's only ever texted once
+      const claim = await consents.updateOne({ _id: c._id, autopayNudgeAt: null }, { $set: { autopayNudgeAt: new Date() } });
+      if (!claim.modifiedCount || !/^[a-f0-9]{32}$/i.test(c.linkId || '')) continue;
+      const link = await paymentLinksCollection.findOne({ publicLinkId: c.linkId });
+      if (!link || link.disabled || link.completedStages?.autopaySetup === true) continue;
+      const es = link.language === 'es';
+      const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://www.texaspremiumins.com';
+      const url = `${appUrl}/${es ? 'es' : 'en'}/pay/${link.publicLinkId}`;
+      const ok = await sendPaymentReminderSMS(normalizePhone(link.customerPhone), null, AUTOPAY_NUDGE[es ? 'es' : 'en'](url));
+      if (ok) console.log(`📱 Autopay reminder sent to ${link.customerPhone}`);
+      else await consents.updateOne({ _id: c._id }, { $set: { autopayNudgeAt: null } }); // retry next round
+      await new Promise((r) => setTimeout(r, 2000)); // pace RingCentral
+    }
+  } catch (err) {
+    console.error('❌ Autopay nudge error:', err.message);
+  }
+}
+
 async function processDocumentReminders() {
   if (!documentRequestsCollection) return;
   try {
@@ -3330,6 +3373,10 @@ async function startServer() {
     // Document request reminders + "received" texts, every 5 min
     setInterval(processDocumentReminders, 5 * 60 * 1000);
     setTimeout(processDocumentReminders, 25000);
+
+    // "Finish your autopay" text, 10 min after the consent, every 5 min
+    setInterval(processAutopayNudges, 5 * 60 * 1000);
+    setTimeout(processAutopayNudges, 35000);
     console.log('⏰ Payment reminder system started');
     // Scheduled messages — run every 60 seconds
     setInterval(processScheduledMessages, 60 * 1000);

@@ -63,6 +63,64 @@ const CardBrandIcon = ({ type }: { type: CardType }) => {
   );
 };
 
+// Pay ✓ → Sign ✓ → Autopay: so it's clear this is the last step, not an extra
+export function FlowSteps({
+  current,
+  es,
+}: {
+  current: 1 | 2 | 3;
+  es: boolean;
+}) {
+  const steps = es
+    ? ["Pago", "Firma", "Pago automático"]
+    : ["Pay", "Sign", "Autopay"];
+  return (
+    <div className="mt-4 px-6">
+      <div className="flex items-center justify-center gap-2">
+        {steps.map((label, i) => {
+          const n = i + 1;
+          const done = n < current;
+          const now = n === current;
+          return (
+            <div key={label} className="flex items-center gap-2">
+              <span
+                className={`flex items-center gap-1.5 text-xs font-semibold ${
+                  done
+                    ? "text-emerald-300"
+                    : now
+                      ? "text-white"
+                      : "text-blue-300/70"
+                }`}
+              >
+                <span
+                  className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold ${
+                    done
+                      ? "bg-emerald-400 text-[#102a56]"
+                      : now
+                        ? "bg-white text-[#102a56]"
+                        : "border border-blue-300/60"
+                  }`}
+                >
+                  {done ? "✓" : n}
+                </span>
+                {label}
+              </span>
+              {n < steps.length && <span className="w-5 h-px bg-blue-300/50" />}
+            </div>
+          );
+        })}
+      </div>
+      {current === 3 && (
+        <p className="mt-2 text-[11px] text-amber-200 font-semibold">
+          {es
+            ? "Último paso: necesario para terminar"
+            : "Last step: required to finish"}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export default function SetupAutopayContent() {
   const t = useTranslations("autopay");
   const searchParams = useSearchParams();
@@ -232,6 +290,35 @@ export default function SetupAutopayContent() {
     return "";
   })();
 
+  // Routing number -> bank name ("111000614" -> "Chase"), checked once all 9 digits are in
+  const [routingBank, setRoutingBank] = useState<{
+    rn: string;
+    valid: boolean;
+    bank: string | null;
+  } | null>(null);
+  useEffect(() => {
+    const rn = formData.routingNumber;
+    if (rn.length !== 9) {
+      setRoutingBank(null);
+      return;
+    }
+    let live = true;
+    fetch(`/api/routing-lookup?rn=${rn}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (live)
+          setRoutingBank({ rn, valid: !!d.valid, bank: d.bank || null });
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [formData.routingNumber]);
+  const routingInvalid =
+    activeTab === "bank" &&
+    routingBank?.rn === formData.routingNumber &&
+    !routingBank.valid;
+
   // The form is on screen: the authorization's "opened" time
   useEffect(() => {
     if (!isCheckingProgress && !noLink && !openedAtRef.current)
@@ -373,6 +460,14 @@ export default function SetupAutopayContent() {
     }
     if (!signed) {
       setError(t("authorization.errorSign"));
+      return;
+    }
+    if (routingInvalid) {
+      setError(
+        isEs
+          ? "El número de ruta no es válido. Revíselo en su cheque o en la app de su banco."
+          : "That routing number isn't valid. Please check it on your check or your bank's app.",
+      );
       return;
     }
     if (
@@ -523,7 +618,7 @@ export default function SetupAutopayContent() {
   // one step to the next looks like one flow
   if (isCheckingProgress) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-white">
+      <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-white">
         <Image
           src="/logo.png"
           alt="Texas Premium Insurance Services"
@@ -557,6 +652,7 @@ export default function SetupAutopayContent() {
           <div className="bg-[#102a56] py-8 text-center border-b border-gray-200">
             <h2 className="text-xl font-bold text-white">{t("title")}</h2>
             <p className="text-blue-200 text-sm mt-1">{t("subtitle")}</p>
+            {redirectTo === "payment" && <FlowSteps current={3} es={isEs} />}
           </div>
 
           {/* Navigation Tabs */}
@@ -821,9 +917,31 @@ export default function SetupAutopayContent() {
                     maxLength={9}
                     value={formData.routingNumber}
                     onChange={handleRoutingNumberChange}
-                    className="w-full px-4 py-3 border border-gray-200 rounded-xl outline-none"
+                    className={`w-full px-4 py-3 border rounded-xl outline-none ${
+                      routingInvalid
+                        ? "border-red-400 bg-red-50/40"
+                        : "border-gray-200"
+                    }`}
                     placeholder={t("bank.routingNumberPlaceholder")}
                   />
+                  {routingBank?.rn === formData.routingNumber &&
+                    (!routingBank.valid ? (
+                      <p className="mt-1.5 text-xs text-red-600 font-medium">
+                        {isEs
+                          ? "Este número de ruta no es válido. Revíselo en su cheque o en la app de su banco."
+                          : "This routing number isn't valid. Please check it on your check or your bank's app."}
+                      </p>
+                    ) : routingBank.bank ? (
+                      <p className="mt-1.5 text-xs text-emerald-700 font-semibold flex items-center gap-1">
+                        <Landmark className="w-3.5 h-3.5" /> {routingBank.bank}
+                      </p>
+                    ) : (
+                      <p className="mt-1.5 text-xs text-amber-700">
+                        {isEs
+                          ? "No encontramos el nombre de este banco. Confirme que el número coincida con su cheque."
+                          : "We couldn't find this bank's name. Please make sure it matches your check."}
+                      </p>
+                    ))}
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">
@@ -967,7 +1085,12 @@ export default function SetupAutopayContent() {
             <button
               type="submit"
               disabled={
-                loading || !agreed || !signed || !!expiryError || !!cvvError
+                loading ||
+                !agreed ||
+                !signed ||
+                !!expiryError ||
+                !!cvvError ||
+                routingInvalid
               }
               className="w-full py-4 bg-[#A0103D] hover:bg-[#800d31] text-white font-bold rounded-xl shadow-lg transition-all transform hover:scale-[1.01] disabled:opacity-50 flex items-center justify-center gap-2"
             >
