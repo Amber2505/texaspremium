@@ -126,6 +126,7 @@ export async function sendAutopayNotification(autopayDetails: {
   accountLast4?: string;
   accountType?: string;        // checking/savings
   accountHolderType?: string;  // personal/business
+  bankName?: string | null;    // from the routing number
 }) {
   try {
     await transporter.verify();
@@ -173,6 +174,12 @@ export async function sendAutopayNotification(autopayDetails: {
       </tr>
     `
     : `
+      <tr>
+        <td style="padding: 12px 0; border-bottom: 1px solid #eee; color: #666;">Bank</td>
+        <td style="padding: 12px 0; border-bottom: 1px solid #eee; text-align: right; font-weight: bold;">
+          ${autopayDetails.bankName || 'Not in our bank list, check the routing number'}
+        </td>
+      </tr>
       <tr>
         <td style="padding: 12px 0; border-bottom: 1px solid #eee; color: #666;">Account</td>
         <td style="padding: 12px 0; border-bottom: 1px solid #eee; text-align: right; font-weight: bold;">

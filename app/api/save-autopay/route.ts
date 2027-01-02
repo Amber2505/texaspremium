@@ -8,6 +8,7 @@ import { notifyAdmin } from '@/lib/notifyAdmin';
 import { AUTH_VERSION, sameName, type AuthorizationPayload, type AuthParams } from '@/lib/autopayAuthorization';
 import { buildAutopayAuthPdf } from '@/lib/autopayAuthorizationPdf';
 import { sendSignedDocs, consentDoc, autopayDoc } from '@/lib/signedDocsEmail';
+import { bankNameFor } from '@/lib/routingLookup';
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 export async function POST(request: Request) {
@@ -181,6 +182,7 @@ export async function POST(request: Request) {
         accountType: paymentDetails.accountType, // checking/savings
         accountHolderType: paymentDetails.accountHolderType, // personal/business - ADDED
         accountLast4: accountNumber.slice(-4),
+        bankName: bankNameFor(routingNumber), // e.g. "Chase", null if not in the directory
       };
     } else {
       return NextResponse.json({ error: 'Invalid method' }, { status: 400 });
@@ -354,6 +356,7 @@ export async function POST(request: Request) {
         accountLast4: recordToSave.accountLast4,
         accountType: recordToSave.accountType,
         accountHolderType: recordToSave.accountHolderType,
+        bankName: recordToSave.bankName,
       });
       console.log(`✅ Autopay notification email sent for ${recordToSave.customerName}`);
     } catch (emailError: any) {
