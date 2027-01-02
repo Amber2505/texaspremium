@@ -1736,8 +1736,18 @@
       "confirmAccountNumber": "Confirm Account Number"
     },
     "authorization": {
-      "text": "I authorize Texas Premium Insurance Services and my insurance carrier to automatically debit this payment method for future insurance payments. I have read and agree to the",
-      "termsLink": "terms of authorization"
+      "termsLink": "terms of authorization",
+      "signingAs": "Signing as",
+      "sameSignature": "Same person who signed the payment authorization, so we'll use that signature.",
+      "ownerSignsCard": "Card owner's signature: type the name on the card",
+      "ownerSignsBank": "Account owner's signature: type the name on the account",
+      "typePlaceholder": "Full name",
+      "mustMatchCard": "Must match the name on the card. The card owner must sign.",
+      "mustMatchBank": "Must match the name on the account. The account owner must sign.",
+      "agreeCard": "I am the owner of this card. I have read the autopay authorization above and agree to it and to the",
+      "agreeBank": "I am the owner of this account (or authorized to sign for the business). I have read the autopay authorization above and agree to it and to the",
+      "signButton": "Sign & Set Up Autopay",
+      "errorSign": "Please sign: type the owner's name exactly as it appears on the card or account."
     },
     "submitButton": "Confirm Autopay Setup",
     "security": {

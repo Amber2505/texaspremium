@@ -7,6 +7,12 @@ import { useTranslations } from "next-intl";
 import { motion } from "framer-motion";
 import { Lock, ShieldCheck, Landmark, CreditCard, Loader2 } from "lucide-react";
 import Image from "next/image";
+import {
+  AUTH_VERSION,
+  autopayAuthText,
+  sameName,
+  type AuthorizationPayload,
+} from "@/lib/autopayAuthorization";
 
 type TabType = "card" | "bank";
 type CardType = "visa" | "mastercard" | "discover" | "amex" | null;
@@ -87,6 +93,31 @@ export default function SetupAutopayContent() {
   const [agreed, setAgreed] = useState(false);
   const [cardType, setCardType] = useState<CardType>(null);
   const isSubmittingRef = useRef(false);
+  // Autopay authorization: who signed the payment authorization on this link (if the
+  // card / account owner is that same person, they sign with one tap)
+  const [consentSigner, setConsentSigner] = useState<{
+    name: string;
+    canReuse: boolean;
+  } | null>(null);
+  const [typedSignature, setTypedSignature] = useState("");
+  const openedAtRef = useRef<Date | null>(null);
+
+  useEffect(() => {
+    if (!linkId) return;
+    fetch(`/api/autopay-consent?linkId=${encodeURIComponent(linkId)}`, {
+      cache: "no-store",
+    })
+      .then((r) => r.json())
+      .then((d) =>
+        d?.signerName
+          ? setConsentSigner({
+              name: d.signerName,
+              canReuse: !!d.canReuseSignature,
+            })
+          : null,
+      )
+      .catch(() => {});
+  }, [linkId]);
 
   // ✅ CHECK IF AUTOPAY IS ALREADY COMPLETE ON PAGE LOAD
   useEffect(() => {
@@ -201,6 +232,38 @@ export default function SetupAutopayContent() {
     return "";
   })();
 
+  // The form is on screen: the authorization's "opened" time
+  useEffect(() => {
+    if (!isCheckingProgress && !noLink && !openedAtRef.current)
+      openedAtRef.current = new Date();
+  }, [isCheckingProgress, noLink]);
+
+  // The authorization text, built from what they typed (same words the PDF uses)
+  const holderName = (
+    activeTab === "card" ? formData.cardholderName : formData.fullName
+  ).trim();
+  const last4 = (
+    activeTab === "card" ? formData.cardNumber : formData.accountNumber
+  )
+    .replace(/\D/g, "")
+    .slice(-4);
+  const authText = autopayAuthText(
+    {
+      method: activeTab,
+      holderName,
+      last4,
+      cardBrand: cardType,
+      accountType: formData.accountType,
+      accountHolderType: formData.accountHolderType,
+    },
+    isEs,
+  );
+  // Same person as the payment authorization: reuse that signature
+  const sameSigner =
+    !!consentSigner?.canReuse && sameName(holderName, consentSigner.name);
+  const signed =
+    !!holderName && (sameSigner || sameName(typedSignature, holderName));
+
   const requiredCvvLength = cardType === "amex" ? 4 : 3;
   const cvvError =
     activeTab === "card" &&
@@ -308,6 +371,10 @@ export default function SetupAutopayContent() {
       setError(t("errors.agreeToTerms"));
       return;
     }
+    if (!signed) {
+      setError(t("authorization.errorSign"));
+      return;
+    }
     if (
       activeTab === "bank" &&
       formData.accountNumber !== formData.confirmAccountNumber
@@ -346,6 +413,33 @@ export default function SetupAutopayContent() {
             activeTab === "card" ? formData.cardholderName : formData.fullName,
           customerEmail,
           customerPhone,
+          authorization: {
+            version: AUTH_VERSION,
+            signerName: holderName,
+            signatureMethod: sameSigner ? "consent-signature" : "typed",
+            typedSignature: sameSigner ? undefined : typedSignature.trim(),
+            agreed: true,
+            openedAt: (openedAtRef.current || new Date()).toISOString(),
+            timeOnPageSeconds: Math.round(
+              (Date.now() - (openedAtRef.current || new Date()).getTime()) /
+                1000,
+            ),
+            device: {
+              userAgent: navigator.userAgent,
+              timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+              language: navigator.language || "",
+              screen: `${window.screen.width}x${window.screen.height}`,
+              viewport: `${window.innerWidth}x${window.innerHeight}`,
+              platform:
+                (
+                  navigator as Navigator & {
+                    userAgentData?: { platform?: string };
+                  }
+                ).userAgentData?.platform ||
+                navigator.platform ||
+                "",
+            },
+          } satisfies AuthorizationPayload,
           ...(activeTab === "card"
             ? {
                 cardNumber: formData.cardNumber,
@@ -769,7 +863,81 @@ export default function SetupAutopayContent() {
               </div>
             )}
 
-            <div className="pt-4">
+            {/* ── Autopay authorization: read and sign ── */}
+            <div className="pt-4 space-y-3">
+              <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                <p className="text-xs font-bold text-[#102a56] uppercase tracking-wider mb-2">
+                  {authText.title}
+                </p>
+                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  {authText.paragraphs.map((p, i) => (
+                    <p
+                      key={i}
+                      className="text-xs text-gray-700 leading-relaxed"
+                    >
+                      {i > 0 && <b>{i}. </b>}
+                      {p}
+                    </p>
+                  ))}
+                </div>
+              </div>
+
+              {sameSigner ? (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3">
+                  <p className="text-xs text-emerald-900">
+                    {t("authorization.signingAs")} <b>{holderName}</b>
+                  </p>
+                  <p className="text-[11px] text-emerald-800 mt-0.5">
+                    {t("authorization.sameSignature")}
+                  </p>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-gray-200 bg-white p-4">
+                  <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">
+                    {t(
+                      activeTab === "card"
+                        ? "authorization.ownerSignsCard"
+                        : "authorization.ownerSignsBank",
+                    )}
+                  </label>
+                  <input
+                    type="text"
+                    value={typedSignature}
+                    onChange={(e) => setTypedSignature(e.target.value)}
+                    placeholder={
+                      holderName || t("authorization.typePlaceholder")
+                    }
+                    autoComplete="off"
+                    className="w-full px-4 py-3 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                  {typedSignature.trim() && (
+                    <p
+                      className="mt-2 text-2xl text-[#102a56] truncate"
+                      style={{
+                        fontFamily:
+                          "'Brush Script MT', 'Segoe Script', cursive",
+                      }}
+                    >
+                      {typedSignature}
+                    </p>
+                  )}
+                  <p
+                    className={`mt-1 text-[11px] ${
+                      typedSignature.trim() &&
+                      !sameName(typedSignature, holderName)
+                        ? "text-red-600 font-medium"
+                        : "text-gray-400"
+                    }`}
+                  >
+                    {t(
+                      activeTab === "card"
+                        ? "authorization.mustMatchCard"
+                        : "authorization.mustMatchBank",
+                    )}
+                  </p>
+                </div>
+              )}
+
               <label className="flex items-start gap-3 cursor-pointer group">
                 <input
                   type="checkbox"
@@ -778,7 +946,11 @@ export default function SetupAutopayContent() {
                   className="mt-1 w-5 h-5 text-[#A0103D] border-gray-300 rounded-md focus:ring-[#A0103D]"
                 />
                 <span className="text-xs text-gray-600 leading-relaxed">
-                  {t("authorization.text")}{" "}
+                  {t(
+                    activeTab === "card"
+                      ? "authorization.agreeCard"
+                      : "authorization.agreeBank",
+                  )}{" "}
                   <a
                     href="/terms#purchases-and-payment"
                     target="_blank"
@@ -794,13 +966,15 @@ export default function SetupAutopayContent() {
 
             <button
               type="submit"
-              disabled={loading || !agreed || !!expiryError || !!cvvError}
+              disabled={
+                loading || !agreed || !signed || !!expiryError || !!cvvError
+              }
               className="w-full py-4 bg-[#A0103D] hover:bg-[#800d31] text-white font-bold rounded-xl shadow-lg transition-all transform hover:scale-[1.01] disabled:opacity-50 flex items-center justify-center gap-2"
             >
               {loading ? (
                 <Loader2 className="animate-spin w-5 h-5" />
               ) : (
-                t("submitButton")
+                t("authorization.signButton")
               )}
             </button>
 

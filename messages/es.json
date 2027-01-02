@@ -1737,8 +1737,18 @@
       "confirmAccountNumber": "Confirmar número de cuenta"
     },
     "authorization": {
-      "text": "Autorizo a Texas Premium Insurance Services y a mi compañía de seguros a debitar automáticamente este método de pago para futuros pagos de seguros. He leído y acepto los",
-      "termsLink": "términos de autorización"
+      "termsLink": "términos de autorización",
+      "signingAs": "Firmando como",
+      "sameSignature": "Es la misma persona que firmó la autorización de pago, así que usaremos esa firma.",
+      "ownerSignsCard": "Firma del dueño de la tarjeta: escriba el nombre que aparece en la tarjeta",
+      "ownerSignsBank": "Firma del dueño de la cuenta: escriba el nombre que aparece en la cuenta",
+      "typePlaceholder": "Nombre completo",
+      "mustMatchCard": "Debe coincidir con el nombre en la tarjeta. El dueño de la tarjeta debe firmar.",
+      "mustMatchBank": "Debe coincidir con el nombre en la cuenta. El dueño de la cuenta debe firmar.",
+      "agreeCard": "Soy el dueño de esta tarjeta. He leído la autorización de pago automático y la acepto, junto con los",
+      "agreeBank": "Soy el dueño de esta cuenta (o estoy autorizado para firmar por el negocio). He leído la autorización de pago automático y la acepto, junto con los",
+      "signButton": "Firmar y activar pago automático",
+      "errorSign": "Por favor firme: escriba el nombre del dueño tal como aparece en la tarjeta o cuenta."
     },
     "submitButton": "Confirmar configuración de pago automático",
     "security": {

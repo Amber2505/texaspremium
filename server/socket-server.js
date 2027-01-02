@@ -950,6 +950,22 @@ async function processDocumentEmails() {
   }
 }
 
+// Signed-forms email fallback (Vercel sends the email; Railway only knocks every 5 min)
+async function runConsentEmailFallback() {
+  if (!process.env.CRON_SECRET) return;
+  try {
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://www.texaspremiumins.com';
+    const res = await fetch(`${appUrl}/api/consent-email-fallback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.CRON_SECRET}` },
+    });
+    if (!res.ok) console.error(`❌ consent-email-fallback: HTTP ${res.status}`);
+  } catch (err) {
+    console.error('❌ consent-email-fallback failed:', err.message);
+  }
+}
+setInterval(runConsentEmailFallback, 5 * 60 * 1000);
+
 async function processDocumentReminders() {
   if (!documentRequestsCollection) return;
   try {

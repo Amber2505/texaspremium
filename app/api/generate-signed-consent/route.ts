@@ -5,8 +5,14 @@
 
 import { NextResponse, after } from "next/server";
 import { PDFDocument, rgb, StandardFonts, PDFPage, PDFFont } from "pdf-lib";
-import nodemailer from "nodemailer";
 import crypto from "crypto";
+import connectToDatabase from "@/lib/mongodb";
+import { buildLinkQuery } from "@/lib/autopayLink";
+import { sendSignedDocs, consentDoc } from "@/lib/signedDocsEmail";
+
+// Autopay links: the customer signs the autopay authorization next, and both forms go in
+// one email. If they stop before that, this one is emailed alone after this long.
+const HOLD_FOR_AUTOPAY_MIN = Number(process.env.CONSENT_EMAIL_HOLD_MIN || 30);
 
 // Helper: draw wrapped text and return new Y position
 function drawWrappedText(
@@ -124,17 +130,19 @@ export async function POST(request: Request) {
     } = body;
 
     let email = body.email || "";
+    const db = (await connectToDatabase).db("db");
 
-    // If email is missing, look it up from DB (supports new publicLinkId + legacy ObjectId)
+    // The payment link (public id or legacy _id): email fallback, real audit times,
+    // and whether the autopay form comes next
+    const linkQuery = body.linkId ? buildLinkQuery(String(body.linkId)) : null;
+    const link: any = linkQuery
+      ? await db.collection("payment_link_generated").findOne(linkQuery).catch(() => null)
+      : null;
+
+    // If email is missing, look it up from DB
     if (!email || !email.trim()) {
       try {
-        const { MongoClient, ObjectId } = await import("mongodb");
-        const mongoClient = await MongoClient.connect(process.env.MONGODB_URI!);
-        const db = mongoClient.db("db");
-
         const phone = body.phone || "";
-        const linkId = body.linkId || "";
-
         if (phone) {
           const payment = await db.collection("completed_payments").findOne(
             { customerPhone: phone.replace(/\D/g, "") },
@@ -142,18 +150,7 @@ export async function POST(request: Request) {
           );
           if (payment?.customerEmail) email = payment.customerEmail;
         }
-
-        if ((!email || !email.trim()) && linkId) {
-          let link = null;
-          if (/^[a-f0-9]{32}$/i.test(linkId)) {
-            link = await db.collection("payment_link_generated").findOne({ publicLinkId: linkId });
-          } else if (linkId.length === 24 && ObjectId.isValid(linkId)) {
-            link = await db.collection("payment_link_generated").findOne({ _id: new ObjectId(linkId) });
-          }
-          if (link?.customerEmail) email = link.customerEmail;
-        }
-
-        await mongoClient.close();
+        if ((!email || !email.trim()) && link?.customerEmail) email = link.customerEmail;
       } catch (err) {
         console.error("⚠️ Error looking up email:", err);
       }
@@ -174,12 +171,18 @@ export async function POST(request: Request) {
     const documentId = crypto.randomUUID();
     const envelopeId = crypto.randomBytes(16).toString("hex").toUpperCase();
 
-    // Timestamps for audit trail
+    // Timestamps for audit trail. All real: when the agent made the link, when the
+    // customer opened this form (signed time minus their time on the page), and when
+    // they signed. (They used to be made up as "2 min / 1 min / 30 s before signing".)
     const now = new Date();
-    const documentCreatedAt = new Date(now.getTime() - 2 * 60 * 1000);
-    const documentSentAt = new Date(now.getTime() - 1 * 60 * 1000);
-    const documentViewedAt = new Date(now.getTime() - 30 * 1000);
     const documentSignedAt = now;
+    const secondsOnPage = Math.max(0, Number(behavioralEvidence?.timeOnPageSeconds) || 0);
+    const documentViewedAt = new Date(now.getTime() - secondsOnPage * 1000);
+    const linkMadeAt = new Date(link?.createdAt || link?.createdAtTimestamp || documentViewedAt);
+    const documentCreatedAt = isNaN(linkMadeAt.getTime()) || linkMadeAt > documentViewedAt
+      ? documentViewedAt
+      : linkMadeAt;
+    const documentSentAt = documentCreatedAt; // the link is the envelope
 
     const formatUTCTimestamp = (date: Date) => {
       const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
@@ -534,10 +537,10 @@ By signing this form, I represent and confirm the following:
     } catch (e) {}
 
     // Timestamps (right column)
-    cert.drawText(`Sent: ${formatCSTTimestamp(documentSentAt)}`, {
+    cert.drawText(`Link created: ${formatCSTTimestamp(documentSentAt)}`, {
       x: margin + 390, y: signerStartY - 12, size: 7.5, font, color: rgb(0.3, 0.3, 0.3),
     });
-    cert.drawText(`Viewed: ${formatCSTTimestamp(documentViewedAt)}`, {
+    cert.drawText(`Opened: ${formatCSTTimestamp(documentViewedAt)}`, {
       x: margin + 390, y: signerStartY - 24, size: 7.5, font, color: rgb(0.3, 0.3, 0.3),
     });
     cert.drawText(`Signed: ${formatCSTTimestamp(documentSignedAt)}`, {
@@ -605,9 +608,8 @@ By signing this form, I represent and confirm the following:
     cy -= 14;
 
     const events = [
-      { action: "Envelope Created", actor: "Texas Premium Insurance Services", detail: "support@texaspremiumins.com", ip: adminIP, ts: documentCreatedAt },
-      { action: "Envelope Sent", actor: "Texas Premium Insurance Services", detail: `to ${email}`, ip: adminIP, ts: documentSentAt },
-      { action: "Document Viewed", actor: customerName, detail: email, ip: signerIP, ts: documentViewedAt },
+      { action: "Payment Link Created", actor: "Texas Premium Insurance Services", detail: `Payment link for ${(link?.customerPhone || body.phone || "").toString()}`, ip: adminIP, ts: documentCreatedAt },
+      { action: "Document Opened", actor: customerName, detail: email, ip: signerIP, ts: documentViewedAt },
       { action: "Document Signed", actor: customerName, detail: `${signatureMethod} | Zip: ${billingZip || "N/A"}`, ip: signerIP, ts: documentSignedAt },
       { action: "Envelope Completed", actor: "System", detail: "All signatures collected", ip: "System", ts: documentSignedAt },
     ];
@@ -745,11 +747,14 @@ By signing this form, I represent and confirm the following:
     const pdfBase64 = Buffer.from(pdfBytes).toString("base64");
 
     // ── Save audit record to MongoDB ──
-    try {
-      const { MongoClient } = await import("mongodb");
-      const mongoClient = await MongoClient.connect(process.env.MONGODB_URI!);
-      const db = mongoClient.db("db");
+    // Autopay comes next on this link: hold the email so both forms go together
+    const holdForAutopay =
+      !!link &&
+      (link.paymentMethod === "card" || link.paymentMethod === "bank") &&
+      link.linkType !== "autopay-only" &&
+      link.completedStages?.autopaySetup !== true;
 
+    try {
       await db.collection("consent_audit_log").insertOne({
         documentId,
         envelopeId,
@@ -774,6 +779,12 @@ By signing this form, I represent and confirm the following:
           .update(`${documentId}-${envelopeId}-${customerName}-${amount}-${cardLast4}-${signerIP}-${billingZip || ""}-${cardholderEmail || ""}-${documentSignedAt.toISOString()}`)
           .digest("hex"),
         pdfBase64,          // full PDF stored for retrieval
+        // Reused (server-side only) when the same person signs the autopay form
+        signatureDataUrl: typeof signatureDataUrl === "string" && signatureDataUrl.length < 800_000 ? signatureDataUrl : null,
+        linkId: body.linkId || null,
+        emailHeldForAutopay: holdForAutopay,
+        emailHoldUntil: holdForAutopay ? new Date(Date.now() + HOLD_FOR_AUTOPAY_MIN * 60_000) : null,
+        emailSentAt: null,
         createdAt: new Date(),
       });
 
@@ -782,123 +793,53 @@ By signing this form, I represent and confirm the following:
       if (linkId) {
         try {
           await db.collection("payment_link_generated").updateOne(
-            { publicLinkId: linkId },
+            linkQuery || { publicLinkId: linkId },
             { $set: { consentDocumentId: documentId } }
           );
         } catch (err) {
           console.error("⚠️ Failed to store consentDocumentId on payment link:", err);
         }
       }
-
-      await mongoClient.close();
     } catch (err) {
       console.error("⚠️ Failed to save consent audit log:", err);
       // Don't block — email still sends even if DB write fails
     }
 
-    // Send emails AFTER the response is sent — don't block the customer's redirect
-    after(async () => {
-     try {
-    const transporter = nodemailer.createTransport({
-      service: "gmail",
-      auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS },
-    });
-
-    const customerEmailHtml = `
-      <!DOCTYPE html>
-      <html>
-      <head><meta charset="UTF-8"></head>
-      <body style="margin: 0; padding: 0; font-family: Arial, sans-serif; background-color: #f5f5f5;">
-        <table width="100%" cellpadding="0" cellspacing="0" style="background-color: #f5f5f5; padding: 20px 0;">
-          <tr><td align="center">
-            <table width="600" cellpadding="0" cellspacing="0" style="background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1);">
-              <tr><td style="padding: 20px; text-align: center;"><img src="https://www.texaspremiumins.com/logo.png" alt="Texas Premium Insurance Services" style="height: 50px;"></td></tr>
-              <tr><td style="background: linear-gradient(135deg, #2563eb 0%, #1e40af 100%); padding: 40px 20px; text-align: center;">
-                <h1 style="color: #ffffff; margin: 0 0 10px; font-size: 24px;">✓ Document Completed</h1>
-                <p style="color: rgba(255,255,255,0.9); margin: 0; font-size: 16px;">Your document has been successfully signed</p>
-              </td></tr>
-              <tr><td style="padding: 40px 30px;">
-                <p style="color: #374151; font-size: 16px;">Hello <strong>${customerName}</strong>,</p>
-                <p style="color: #374151; font-size: 16px;">Your Payment Authorization has been completed and signed successfully. The complete document with Certificate of Completion is attached to this email.</p>
-                <table width="100%" cellpadding="0" cellspacing="0" style="background-color: #f9fafb; border-radius: 6px; border: 1px solid #e5e7eb; margin-top: 20px;">
-                  <tr><td style="padding: 20px;">
-                    <p style="color: #6b7280; font-size: 13px; margin: 0 0 12px; font-weight: 600; text-transform: uppercase;">Document Details</p>
-                    <table width="100%" cellpadding="0" cellspacing="0">
-                      <tr><td style="padding: 6px 0; color: #6b7280; font-size: 14px;">Amount:</td><td style="padding: 6px 0; color: #111827; font-size: 14px; font-weight: 600; text-align: right;">$${amount} USD</td></tr>
-                      <tr><td style="padding: 6px 0; color: #6b7280; font-size: 14px;">Card:</td><td style="padding: 6px 0; color: #111827; font-size: 14px; text-align: right;">****${cardLast4}</td></tr>
-                      <tr><td style="padding: 6px 0; color: #6b7280; font-size: 14px;">Billing Zip:</td><td style="padding: 6px 0; color: #111827; font-size: 14px; text-align: right;">${billingZip || "—"}</td></tr>
-                      <tr><td style="padding: 6px 0; color: #6b7280; font-size: 14px;">Date:</td><td style="padding: 6px 0; color: #111827; font-size: 14px; text-align: right;">${todayDate}</td></tr>
-                    </table>
-                  </td></tr>
-                </table>
-                <p style="color: #6b7280; font-size: 13px; margin: 20px 0 0; line-height: 1.5;">
-                  Please save this email and the attached document for your records. If you have any questions about your policy or this charge, please contact us at <a href="mailto:support@texaspremiumins.com" style="color: #2563eb;">support@texaspremiumins.com</a>.
-                </p>
-              </td></tr>
-              <tr><td style="padding: 30px; background-color: #f9fafb; border-top: 1px solid #e5e7eb;">
-                <p style="color: #9ca3af; font-size: 11px; margin: 0;">Envelope ID: ${envelopeId}<br>Document ID: ${documentId}</p>
-              </td></tr>
-            </table>
-          </td></tr>
-        </table>
-      </body>
-      </html>
-    `;
-
-    const emailRecipients = [email];
-    if (cardholderEmail && cardholderEmail.trim() && cardholderEmail.toLowerCase() !== email.toLowerCase()) {
-      emailRecipients.push(cardholderEmail.trim());
+    // Autopay link: the email waits for the autopay form (both go together), or the
+    // 30-minute fallback sends this one alone. Otherwise email it now, after the response.
+    if (!holdForAutopay) {
+      after(async () => {
+        try {
+          const to = [email];
+          if (cardholderEmail && cardholderEmail.trim()) to.push(cardholderEmail.trim());
+          const beSummary = be.timeOnPageSeconds
+            ? `Time on page: ${be.timeOnPageSeconds}s | Scroll: ${be.maxScrollDepthPct}% | Fields focused: ${totalFieldFocuses}x | AVS attested: ${be.avsAttested ? "Yes" : "No"}`
+            : "Not captured";
+          await sendSignedDocs({
+            to,
+            customerName,
+            spanish: isSpanish,
+            docs: [
+              consentDoc(
+                { customerName, amount, cardLast4, billingZip, pdfBase64, envelopeId, documentId, timestamps: { documentSignedAt } },
+                isSpanish,
+              ),
+            ],
+            officeNote: `<p><strong>Amount:</strong> $${amount} · <strong>Card:</strong> ****${cardLast4} · <strong>Zip:</strong> ${billingZip || "(not provided)"}</p>
+              <p><strong>Signature:</strong> ${signatureMethod} · <strong>IP:</strong> ${signerIP}</p>
+              <p><strong>Behavioral evidence:</strong> ${beSummary}</p>
+              <p><strong>Browser:</strong> ${String(userAgent || "Unknown").replace(/</g, "&lt;")}</p>`,
+          });
+          await db.collection("consent_audit_log").updateOne({ documentId }, { $set: { emailSentAt: new Date() } });
+        } catch (err) {
+          console.error("⚠️ Post-response email send failed:", err);
+        }
+      });
     }
-
-    await transporter.sendMail({
-      from: process.env.EMAIL_USER,
-      to: emailRecipients.join(", "),
-      subject: isSpanish ? `✓ Documento Completado - Autorización de Pago` : `✓ Document Completed - Payment Authorization`,
-      html: customerEmailHtml,
-      attachments: [{
-        filename: `Payment_Authorization_${customerName.replace(/\s+/g, "_")}.pdf`,
-        content: pdfBase64, encoding: "base64",
-      }],
-    });
-
-    // Internal notification
-    const beSummary = be.timeOnPageSeconds
-      ? `Time on page: ${be.timeOnPageSeconds}s | Scroll: ${be.maxScrollDepthPct}% | Fields focused: ${totalFieldFocuses}x | AVS attested: ${be.avsAttested ? "Yes" : "No"}`
-      : "Not captured";
-
-    await transporter.sendMail({
-      from: process.env.EMAIL_USER,
-      to: process.env.NOTIFICATION_EMAIL,
-      subject: `[INTERNAL] Payment Authorization - ${customerName} - $${amount}`,
-      html: `
-        <h2>Payment Authorization Received</h2>
-        <p><strong>Customer:</strong> ${customerName}</p>
-        <p><strong>Amount:</strong> $${amount}</p>
-        <p><strong>Card Last 4:</strong> ****${cardLast4}</p>
-        <p><strong>Account Email:</strong> ${email}</p>
-        <p><strong>Cardholder Email:</strong> ${cardholderEmail || "(not provided)"}</p>
-        <p><strong>Billing Zip:</strong> ${billingZip || "(not provided)"}</p>
-        <p><strong>Signature Method:</strong> ${signatureMethod}</p>
-        <p><strong>Customer IP:</strong> ${signerIP}</p>
-        <p><strong>Behavioral Evidence:</strong> ${beSummary}</p>
-        <p><strong>Browser:</strong> ${userAgent || "Unknown"}</p>
-        <p><strong>Envelope ID:</strong> ${envelopeId}</p>
-        <hr>
-        <p style="color: #666; font-size: 12px;">Full behavioral evidence and audit trail are included in the attached Certificate of Completion.</p>
-      `,
-      attachments: [{
-        filename: `Payment_Authorization_${customerName.replace(/\s+/g, "_")}.pdf`,
-        content: pdfBase64, encoding: "base64",
-      }],
-    });
-     } catch (err) {
-       console.error("⚠️ Post-response email send failed:", err);
-     }
-    });
 
     return NextResponse.json({
       success: true,
-      message: "PDF generated; emails queued after response",
+      message: holdForAutopay ? "PDF generated; email waits for the autopay form" : "PDF generated; emails queued after response",
       documentId,
       envelopeId,
     });

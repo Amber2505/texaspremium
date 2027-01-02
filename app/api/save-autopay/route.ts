@@ -1,28 +1,33 @@
 // api/save-autopay/route.ts
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
 import connectToDatabase from "@/lib/mongodb";
 import { autopayLinkState, buildLinkQuery } from "@/lib/autopayLink";
 import { encrypt, validateCardNumber, validateRoutingNumber } from '@/lib/encryption';
 import { sendAutopayNotification } from '@/lib/email';
 import { notifyAdmin } from '@/lib/notifyAdmin';
+import { AUTH_VERSION, sameName, type AuthorizationPayload, type AuthParams } from '@/lib/autopayAuthorization';
+import { buildAutopayAuthPdf } from '@/lib/autopayAuthorizationPdf';
+import { sendSignedDocs, consentDoc, autopayDoc } from '@/lib/signedDocsEmail';
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    
-    const { 
-      method, 
-      customerName, 
+
+    const {
+      method,
+      customerName,
       customerPhone,
       linkId,
-      ...paymentDetails 
-    } = body;
+      authorization,
+      ...paymentDetails
+    } = body as any;
+    const auth = (authorization || null) as AuthorizationPayload | null;
 
     // Validation: Ensure we have a name and a phone number
     if (!customerName || !customerPhone) {
       return NextResponse.json(
-        { error: 'Customer Name and Phone Number are required' }, 
+        { error: 'Customer Name and Phone Number are required' },
         { status: 400 }
       );
     }
@@ -87,6 +92,46 @@ export async function POST(request: Request) {
       );
     }
 
+    // ── Signed autopay authorization (the owner of the card / account signs) ──
+    const holderName = String(
+      (method === 'card' ? paymentDetails.cardholderName : paymentDetails.accountHolderName) || customerName,
+    ).trim();
+    const signError = (en: string, sp: string) =>
+      NextResponse.json({ error: es ? sp : en, state: "signature" }, { status: 400 });
+    if (!auth || auth.agreed !== true || auth.version !== AUTH_VERSION) {
+      return signError(
+        "Please read and sign the autopay authorization.",
+        "Lea y firme la autorización de pago automático.",
+      );
+    }
+    if (!sameName(auth.signerName, holderName)) {
+      return signError(
+        "The person signing must be the owner of this card or account.",
+        "La persona que firma debe ser el dueño(a) de esta tarjeta o cuenta.",
+      );
+    }
+    // Same person who just signed the payment authorization: reuse that signature
+    let signatureMethod = auth.signatureMethod;
+    let signaturePng: string | null = null;
+    const consent = link.consentDocumentId
+      ? await db.collection("consent_audit_log").findOne({ documentId: link.consentDocumentId })
+      : null;
+    if (signatureMethod === "consent-signature") {
+      if (!consent || !sameName(consent.customerName, holderName)) {
+        return signError(
+          "Please type the card or account owner's name to sign.",
+          "Escriba el nombre del dueño(a) de la tarjeta o cuenta para firmar.",
+        );
+      }
+      signaturePng = consent.signatureDataUrl || null;
+      if (!signaturePng) signatureMethod = "typed"; // older consent without the image saved
+    } else if (!sameName(auth.typedSignature, holderName)) {
+      return signError(
+        "Type the card or account owner's full name to sign.",
+        "Escriba el nombre completo del dueño(a) de la tarjeta o cuenta para firmar.",
+      );
+    }
+
     // Prepare the base record
     let recordToSave: any = {
       customerName: customerName.trim(),
@@ -118,7 +163,7 @@ export async function POST(request: Request) {
         cardLast4: cardNumber.slice(-4),
         cardBrand: detectCardBrand(cardNumber),
       };
-    } 
+    }
     // Handle Bank Logic
     else if (method === 'bank') {
       const accountNumber = paymentDetails.accountNumber.replace(/\s/g, '');
@@ -141,8 +186,93 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Invalid method' }, { status: 400 });
     }
 
+    // ── Build the signed Autopay Authorization PDF (only last 4 digits on it) ──
+    const signedAt = new Date();
+    const openedAt = auth.openedAt && !isNaN(Date.parse(auth.openedAt)) && Date.parse(auth.openedAt) <= signedAt.getTime()
+      ? new Date(auth.openedAt)
+      : new Date(signedAt.getTime() - Math.max(0, Number(auth.timeOnPageSeconds) || 0) * 1000);
+    const signerIP =
+      (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() ||
+      request.headers.get("x-real-ip") ||
+      "Unknown";
+    const params: AuthParams = {
+      method,
+      holderName,
+      last4: method === 'card' ? recordToSave.cardLast4 : recordToSave.accountLast4,
+      cardBrand: recordToSave.cardBrand || null,
+      accountType: recordToSave.accountType || null,
+      accountHolderType: recordToSave.accountHolderType || null,
+    };
+    const device = {
+      userAgent: String(auth.device?.userAgent || request.headers.get("user-agent") || "").slice(0, 400),
+      timezone: String(auth.device?.timezone || "").slice(0, 60),
+      language: String(auth.device?.language || "").slice(0, 30),
+      screen: String(auth.device?.screen || "").slice(0, 30),
+      viewport: String(auth.device?.viewport || "").slice(0, 30),
+      platform: String(auth.device?.platform || "").slice(0, 60),
+    };
+    const pdf = await buildAutopayAuthPdf({
+      spanish: es,
+      params,
+      signerName: holderName,
+      signatureMethod,
+      signaturePng,
+      typedSignature: signatureMethod === "typed" ? (auth.typedSignature || holderName) : null,
+      customerPhone: recordToSave.customerPhone,
+      linkId: String(linkId),
+      paymentAuthDocumentId: consent?.documentId || null,
+      signerIP,
+      device,
+      openedAt,
+      signedAt,
+      timeOnPageSeconds: Math.max(0, Math.round(Number(auth.timeOnPageSeconds) || 0)),
+    });
+    const methodLabel =
+      method === 'card'
+        ? `${String(recordToSave.cardBrand || 'card').toUpperCase()} ****${params.last4}`
+        : `${recordToSave.accountType === 'savings' ? 'Savings' : 'Checking'} ****${params.last4}`;
+
+    recordToSave.authorization = {
+      documentId: pdf.documentId,
+      envelopeId: pdf.envelopeId,
+      version: AUTH_VERSION,
+      signerName: holderName,
+      signatureMethod,
+      signedAt,
+      signerIP,
+    };
+
     // Insert new record
     const result = await autopayCollection.insertOne(recordToSave);
+
+    // Full proof of the authorization, kept with the PDF
+    const authLog = {
+      documentId: pdf.documentId,
+      envelopeId: pdf.envelopeId,
+      version: AUTH_VERSION,
+      text: pdf.text,
+      language: es ? "es" : "en",
+      linkId: String(linkId),
+      autopayId: result.insertedId,
+      paymentAuthDocumentId: consent?.documentId || null,
+      signerName: holderName,
+      signatureMethod,
+      typedSignature: signatureMethod === "typed" ? (auth.typedSignature || holderName) : null,
+      method,
+      methodLabel,
+      last4: params.last4,
+      customerPhone: recordToSave.customerPhone,
+      signerIP,
+      device,
+      openedAt,
+      signedAt,
+      timeOnPageSeconds: Math.round(Number(auth.timeOnPageSeconds) || 0),
+      verificationHash: pdf.verificationHash,
+      pdfBase64: pdf.pdfBase64,
+      emailSentAt: null as Date | null,
+      createdAt: new Date(),
+    };
+    await db.collection("autopay_authorization_log").insertOne(authLog);
 
     // Autopay-only link: used up now (a payment link is marked by update-progress)
     if (link.linkType === "autopay-only") {
@@ -160,6 +290,52 @@ export async function POST(request: Request) {
         },
       );
     }
+
+    // ── One email with both signed forms (after the response, so the customer isn't waiting) ──
+    after(async () => {
+      let claimedConsent = false;
+      try {
+        // The payment authorization waits for this step so both go in one email.
+        // Claim it so the 30-minute fallback can't send it too.
+        if (consent?.documentId) {
+          const claim = await db.collection("consent_audit_log").updateOne(
+            { documentId: consent.documentId, emailHeldForAutopay: true, emailSentAt: null },
+            { $set: { emailSentAt: new Date(), emailSentWith: pdf.documentId } },
+          );
+          claimedConsent = claim.modifiedCount === 1;
+        }
+        const docs = claimedConsent
+          ? [consentDoc(consent, es), autopayDoc(authLog, es)]
+          : [autopayDoc(authLog, es)];
+        const to = [
+          consent?.email,
+          consent?.cardholderEmail,
+          link.customerEmail,
+          (body as any).customerEmail,
+        ].filter((e): e is string => typeof e === "string" && /\S+@\S+\.\S+/.test(e));
+        await sendSignedDocs({
+          to,
+          customerName: holderName,
+          spanish: es,
+          docs,
+          officeNote: `<p><strong>Autopay:</strong> ${methodLabel} · signed by ${holderName} (${signatureMethod === "typed" ? "typed signature" : "same signature as the payment authorization"}) · IP ${signerIP}</p>`,
+        });
+        await db.collection("autopay_authorization_log").updateOne(
+          { documentId: pdf.documentId },
+          { $set: { emailSentAt: new Date(), emailedTo: to } },
+        );
+        console.log(`📧 Signed forms emailed (${docs.length}) for ${holderName}`);
+      } catch (err: any) {
+        console.error("❌ Signed forms email failed:", err?.message || err);
+        // Let the fallback send them later
+        if (claimedConsent && consent?.documentId) {
+          await db.collection("consent_audit_log").updateOne(
+            { documentId: consent.documentId },
+            { $set: { emailSentAt: null } },
+          ).catch(() => {});
+        }
+      }
+    });
 
     // ✅ Send notification email (fire-and-forget — don't fail the request if email fails)
     try {
@@ -193,10 +369,11 @@ export async function POST(request: Request) {
       eventId: `autopay-${result.insertedId.toString()}`,
     });
 
-    return NextResponse.json({ 
-      success: true, 
+    return NextResponse.json({
+      success: true,
       id: result.insertedId,
-      message: 'Autopay information saved successfully.' 
+      authorizationDocumentId: pdf.documentId,
+      message: 'Autopay information saved successfully.'
     });
 
   } catch (error) {
